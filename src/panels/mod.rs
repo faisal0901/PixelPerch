@@ -231,14 +231,38 @@ pub trait Panel {
     }
 }
 
+/// What goes on in any of `panels`: an agent at work before music.
+pub fn live_of(panels: &[Box<dyn Panel>]) -> Option<Live> {
+    agent_live(panels).or_else(|| panels.iter().find_map(|p| p.live()))
+}
+
+/// The agent at work, if it is.
+pub fn agent_live(panels: &[Box<dyn Panel>]) -> Option<Live> {
+    panels.iter().filter(|p| p.id() == PanelId::Ai).find_map(|p| p.live())
+}
+
+/// What a step works on, and the lines it has added and taken away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveDetail {
+    /// Whose logo turns beside it.
+    pub brand: crate::ui::brand::Brand,
+    pub what: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
 /// What the closed island shows for a live activity.
 pub struct Live {
     pub art: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
+    /// Shown while there is no `art`.
+    pub glyph: char,
     pub color: crate::config::Rgba,
     pub playing: bool,
     /// The song and who sings it, for the wider closed island.
     pub title: String,
     pub artist: String,
+    /// An agent's step, told on one line in place of the title and artist.
+    pub detail: Option<LiveDetail>,
     /// Current synced lyric line for the closed island, when enabled.
     pub lyric: Option<String>,
     /// Delay until the next lyric timestamp (ms), for a one-shot redraw.

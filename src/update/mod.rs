@@ -34,6 +34,8 @@ const FEED: &str = match option_env!("PIXELPERCH_FEED") {
 /// Each kind of PC fetches its own; x64's names are the ones there always were.
 const SETUP: &str = if cfg!(target_arch = "aarch64") { "PixelPerch-Setup-arm64.exe" } else { "PixelPerch-Setup.exe" };
 const OFFER: &str = if cfg!(target_arch = "aarch64") { "update-arm64.json" } else { "update.json" };
+/// This is a fork: the original's releases would put the original in its place.
+const FORK: bool = true;
 const EVERY: Duration = Duration::from_secs(60 * 60);
 /// After signing in, the network takes a moment.
 const FIRST: Duration = Duration::from_secs(20);
@@ -64,7 +66,7 @@ fn folder() -> PathBuf {
 pub fn sync(by_itself: bool, tx: &EventSender) {
     // The Store's copy needs it too, to start again after a restore.
     TO_APP.set(Some(tx.clone()));
-    if STORE {
+    if STORE || FORK {
         return;
     }
     THREAD.with_borrow_mut(|t| {

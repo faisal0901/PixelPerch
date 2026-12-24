@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
@@ -17,6 +18,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1SvgDocument, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
@@ -582,6 +584,49 @@ impl Painter<'_> {
             ctx.DrawSvgDocument(doc);
             ctx.SetTransform(&was);
         });
+    }
+
+    /// What `f` draws, turned about a point (`turns`: 1 is once round).
+    pub fn turned(&mut self, cx: f32, cy: f32, turns: f32, f: impl FnOnce(&mut Self)) {
+        let (s, c) = (turns * std::f32::consts::TAU).sin_cos();
+        let turn = Matrix3x2 { m11: c, m12: s, m21: -s, m22: c, m31: cx - cx * c + cy * s, m32: cy - cx * s - cy * c };
+        unsafe {
+            let mut was = Matrix3x2::default();
+            self.ctx.GetTransform(&mut was);
+            self.ctx.SetTransform(&(turn * was));
+            f(self);
+            self.ctx.SetTransform(&was);
+        }
+    }
+
+    /// What `f` draws in `r`, as one see-through piece.
+    pub fn faded(&mut self, r: RectF, opacity: f32, f: impl FnOnce(&mut Self)) {
+        self.layer(r, opacity, None, f);
+    }
+
+    /// What `f` draws in `r`, coming out of nothing over the first `h`: more
+    /// lies above.
+    pub fn fading_top(&mut self, r: RectF, h: f32, f: impl FnOnce(&mut Self)) {
+        let brush = self.gradient(Rgba(0xFF, 0xFF, 0xFF, 0xFF), 0xFF, Vector2 { x: r.x, y: r.y + h }, Vector2 { x: r.x, y: r.y });
+        self.layer(r, 1.0, brush, f);
+    }
+
+    fn layer(&mut self, r: RectF, opacity: f32, brush: Option<ID2D1LinearGradientBrush>, f: impl FnOnce(&mut Self)) {
+        let mut how = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: d2d_rect(r),
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 { m11: 1.0, m22: 1.0, ..Default::default() },
+            opacity,
+            opacityBrush: ManuallyDrop::new(brush.and_then(|b| b.cast().ok())),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.ctx.PushLayer(&how, None);
+            f(self);
+            self.ctx.PopLayer();
+            ManuallyDrop::drop(&mut how.opacityBrush);
+        }
     }
 
     /// A horizontal bar filled to `value` (0..=1).

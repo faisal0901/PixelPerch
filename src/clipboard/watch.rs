@@ -244,6 +244,31 @@ pub fn read_text(hwnd: HWND) -> Option<String> {
     out
 }
 
+/// What a paste takes: files, else text, else a picture. Unlike the history
+/// it leaves nothing out, neither a screenshot tool's picture nor our own copy.
+pub fn read_for_paste(hwnd: HWND) -> Option<Captured> {
+    if !open(hwnd) {
+        return None;
+    }
+    let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+    let png = format("PNG");
+    let got = if has(CF_HDROP.0 as u32) {
+        files().map(Captured::Files)
+    } else if has(CF_UNICODETEXT.0 as u32) {
+        text().map(Captured::Text)
+    } else if has(png) {
+        bytes_of(png).map(Captured::Image)
+    } else if has(CF_DIB.0 as u32) {
+        bytes_of(CF_DIB.0 as u32).and_then(|d| bmp_from_dib(&d)).map(Captured::Image)
+    } else {
+        None
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    got
+}
+
 /// Reads the clipboard after `WM_CLIPBOARDUPDATE`; `None` when skipped,
 /// empty, or another app keeps it locked.
 /// Returns the content, whether it is private, and the program it came from.

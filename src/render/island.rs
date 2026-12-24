@@ -7,7 +7,8 @@
 //!     ├── tint     (SpriteVisual: theme tint colour over the blur)
 //!     ├── hl_layer (ContainerVisual, pinned to the window like content)
 //!     │   └── hl   (SpriteVisual: rounded hover highlight; taskbar)
-//!     └── content  (SpriteVisual: D2D drawing surface)
+//!     └── content  (SpriteVisual: D2D drawing surface; with `split_content`
+//!                   two children show it, the tabs' row and what is below)
 //! └── shoulders (two corner pieces for the hanging notch; see shoulder.rs)
 //! ```
 //!
@@ -59,6 +60,10 @@ pub struct IslandVisual {
     bars: ContainerVisual,
     bar_sprites: Vec<SpriteVisual>,
     bars_on: bool,
+    /// A small drawing that turns on the closed island, how large it is and
+    /// which one.
+    spinner: Option<(SpriteVisual, f32, u32)>,
+    spinner_on: bool,
     hwnd: isize,
     dev_compositor: windows::UI::Composition::Compositor,
     shoulders: Shoulders,
@@ -74,6 +79,9 @@ pub struct IslandVisual {
     /// The next shape goes with its content at once (see
     /// `snap_content_next_shape`).
     snap_content: bool,
+    /// The content's upper part and the rest, and how far down (physical px)
+    /// one ends and the other begins (`split_content`).
+    halves: Option<(SpriteVisual, SpriteVisual, f32)>,
     /// The island's size as last set.
     shape_size: Vector2,
     /// How long its animations take next to the usual ones.
@@ -96,6 +104,11 @@ const POP_IN_MS: i64 = 140;
 const POP_OUT_MS: i64 = 120;
 /// The shortest an animation can be.
 const AT_ONCE: TimeSpan = TimeSpan { duration: 10_000 };
+/// Another tab's content: how far it slides (DIP), and how long that and its
+/// fade take. The slide lands softly, so the end of it is hardly seen.
+const ENTER_BY: f32 = 18.0;
+const ENTER_MS: i64 = 260;
+const ENTER_FADE_MS: i64 = 170;
 /// A sliding dock's fade.
 const SLIDE_FADE_MS: i64 = 200;
 
@@ -254,6 +267,9 @@ impl IslandVisual {
             content_from_island: false,
             content_after: None,
             snap_content: false,
+            halves: None,
+            spinner: None,
+            spinner_on: false,
             shape_size: Vector2 { x: 0.0, y: 0.0 },
             pace: 1.0,
         })
@@ -529,6 +545,54 @@ impl IslandVisual {
         self.content.StartAnimation(&HSTRING::from("Opacity"), &a)
     }
 
+    /// Shows what `draw` draws at `(x, y)`, `side` wide and high (physical px,
+    /// island-relative), and turns it (`turn`); `None` hides it. Windows turns
+    /// it: no work of ours while an agent is at work. The last number says which
+    /// drawing it is: it is made again only for another.
+    pub fn set_spinner(&mut self, dev: &RenderDevice, place: Option<(f32, f32, f32, u32)>, turn: bool, draw: impl FnOnce(&CompositionDrawingSurface) -> Result<()>) -> Result<()> {
+        const ROUND_MS: i64 = 2400;
+        const ANGLE: &str = "RotationAngleInDegrees";
+        let Some((x, y, side, which)) = place else {
+            if let Some((s, ..)) = self.spinner.as_ref().filter(|_| self.spinner_on) {
+                s.StopAnimation(&HSTRING::from(ANGLE))?;
+                s.SetIsVisible(false)?;
+                self.spinner_on = false;
+            }
+            return Ok(());
+        };
+        let c = &self.dev_compositor;
+        if self.spinner.as_ref().is_none_or(|s| (s.1, s.2) != (side, which)) {
+            if let Some((old, ..)) = self.spinner.take() {
+                self.island.Children()?.Remove(&old)?;
+                self.spinner_on = false;
+            }
+            let surface = dev.create_surface(side, side)?;
+            draw(&surface)?;
+            let s = c.CreateSpriteVisual()?;
+            s.SetBrush(&c.CreateSurfaceBrushWithSurface(&surface)?)?;
+            s.SetSize(Vector2 { x: side, y: side })?;
+            s.SetCenterPoint(Vector3 { x: side / 2.0, y: side / 2.0, z: 0.0 })?;
+            self.island.Children()?.InsertAtTop(&s)?;
+            self.spinner = Some((s, side, which));
+        }
+        let Some((s, ..)) = &self.spinner else { return Ok(()) };
+        s.SetOffset(Vector3 { x, y, z: 0.0 })?;
+        if !self.spinner_on {
+            s.SetIsVisible(true)?;
+            if turn {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                let even = c.CreateLinearEasingFunction()?;
+                a.InsertKeyFrame(0.0, 0.0)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 360.0, &even)?;
+                a.SetDuration(TimeSpan { duration: ROUND_MS * 10_000 })?;
+                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                s.StartAnimation(&HSTRING::from(ANGLE), &a)?;
+            }
+            self.spinner_on = true;
+        }
+        Ok(())
+    }
+
     /// Shows animated equaliser bars at `(x, y)` (physical px, island-relative),
     /// `h` tall, in `color`; `None` hides and stops them.
     pub fn set_bars(&mut self, place: Option<(f32, f32, f32, f32, Rgba)>) -> Result<()> {
@@ -578,8 +642,51 @@ impl IslandVisual {
         brush.SetStretch(CompositionStretch::None)?;
         brush.SetHorizontalAlignmentRatio(0.0)?;
         brush.SetVerticalAlignmentRatio(0.0)?;
-        self.content.SetBrush(&brush)?;
-        self.content.SetSize(Vector2 { x: w, y: h })
+        self.content.SetSize(Vector2 { x: w, y: h })?;
+        let Some((above, below, at)) = &self.halves else { return self.content.SetBrush(&brush) };
+        // Both show the same drawing, each its own part: nothing is drawn twice.
+        let c = &self.dev_compositor;
+        for (half, top, bottom) in [(above, 0.0, h - at), (below, *at, 0.0)] {
+            half.SetBrush(&brush)?;
+            half.SetSize(Vector2 { x: w, y: h })?;
+            half.SetClip(&c.CreateInsetClipWithInsets(0.0, top, 0.0, bottom)?)?;
+        }
+        Ok(())
+    }
+
+    /// From the next `resize_content` on, what is below `at` (physical px) can
+    /// come in by itself (`enter`), while the tabs above it stay.
+    pub fn split_content(&mut self, at: f32) -> Result<()> {
+        if let Some(halves) = &mut self.halves {
+            halves.2 = at;
+            return Ok(());
+        }
+        let c = &self.dev_compositor;
+        let (above, below) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        let kids = self.content.Children()?;
+        kids.InsertAtTop(&above)?;
+        kids.InsertAtTop(&below)?;
+        self.halves = Some((above, below, at));
+        Ok(())
+    }
+
+    /// What was just drawn below the tabs slides in from the side (`from`: 1
+    /// the right, -1 the left) and fades in. Windows moves it: at the
+    /// display's own rate, and with no work of ours.
+    pub fn enter(&self, from: f32, scale: f32) -> Result<()> {
+        let Some((_, below, _)) = &self.halves else { return Ok(()) };
+        let c = &self.dev_compositor;
+        let soft = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.1, y: 0.9 }, Vector2 { x: 0.2, y: 1.0 })?;
+        let slide = c.CreateVector3KeyFrameAnimation()?;
+        slide.InsertKeyFrame(0.0, Vector3 { x: from * ENTER_BY * scale, y: 0.0, z: 0.0 })?;
+        slide.InsertKeyFrameWithEasingFunction(1.0, Vector3::default(), &soft)?;
+        slide.SetDuration(TimeSpan { duration: ENTER_MS * 10_000 })?;
+        below.StartAnimation(&HSTRING::from("Offset"), &slide)?;
+        let show = c.CreateScalarKeyFrameAnimation()?;
+        show.InsertKeyFrame(0.0, 0.0)?;
+        show.InsertKeyFrame(1.0, 1.0)?;
+        show.SetDuration(TimeSpan { duration: ENTER_FADE_MS * 10_000 })?;
+        below.StartAnimation(&HSTRING::from("Opacity"), &show)
     }
 
     pub fn content_surface(&self) -> &CompositionDrawingSurface {
@@ -656,6 +763,96 @@ mod tests {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+
+    /// Another tab's content comes in while the tabs above it stay, and ends
+    /// up exactly where it was drawn.
+    #[test]
+    #[ignore = "shows a window and reads its pixels"]
+    fn live_new_content_comes_in_and_the_tabs_stay() {
+        use crate::ui::painter::{TextCache, draw_on};
+        let (stage, mut v) = Stage::new();
+        v.split_content(20.0).unwrap();
+        v.resize_content(&stage.dev, W as f32, H as f32).unwrap();
+        v.set_theme(&solid(Rgba(0, 0, 0, 255))).unwrap();
+        v.set_shape(Vector2 { x: W as f32, y: H as f32 }, Vector2 { x: 0.0, y: 0.0 }, 0.0, None, 0.0, false).unwrap();
+        v.set_content_opacity(1.0).unwrap();
+        draw_on(v.content_surface(), &stage.dev.dwrite, &TextCache::default(), &Theme::default(), 1.0, |p| p.round_rect(RectF { x: 100.0, y: 0.0, w: 200.0, h: H as f32 }, 0.0, RED)).unwrap();
+        wait(500);
+        let whole = Some((100, 0, 300, H));
+        assert_eq!(red(stage.at), whole);
+        v.enter(1.0, 1.0).unwrap();
+        let (start, mut tabs, mut steps) = (Instant::now(), true, std::collections::BTreeSet::new());
+        while start.elapsed() < Duration::from_millis(400) {
+            let shot = crate::tools::capture::grab(stage.at).unwrap();
+            let at = |x: i32, y: i32| shot.px[((y * W + x) * 4 + 2) as usize];
+            tabs &= at(150, 10) > 200;
+            steps.insert(at(200, 40));
+            wait(1);
+        }
+        assert!(tabs, "the tabs went away");
+        assert!(steps.len() > 4, "it did not come in bit by bit: {steps:?}");
+        assert_eq!(red(stage.at), whole);
+    }
+
+    /// How long a drawing takes to be seen on the screen, after pauses as
+    /// people make while typing: ours, and a plain window's to compare.
+    #[test]
+    #[ignore = "shows a window and reads its pixels"]
+    fn live_time_until_it_is_seen() {
+        use crate::ui::painter::{TextCache, draw_on};
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, ReleaseDC};
+        const PAUSES: [u64; 9] = [70, 500, 120, 900, 250, 350, 85, 700, 180];
+        let (stage, mut v) = Stage::new();
+        v.set_theme(&solid(Rgba(0, 0, 0, 255))).unwrap();
+        v.set_shape(Vector2 { x: W as f32, y: H as f32 }, Vector2 { x: 0.0, y: 0.0 }, 0.0, None, 0.0, false).unwrap();
+        v.set_content_opacity(1.0).unwrap();
+        let top = stage.at.bottom + 20;
+        let plain = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("Static"), w!(""), WS_POPUP | WS_VISIBLE, stage.at.left, top, W, H, None, None, None, None).unwrap() };
+        wait(500);
+        let (cache, theme) = (TextCache::default(), Theme::default());
+        println!("{}", crate::render::device::tests::gpu());
+        for ours in [true, false].into_iter().take(if std::env::var_os("NP_OURS_ONLY").is_some() { 1 } else { 2 }) {
+            let y = if ours { stage.at.top } else { top } + 26;
+            let spot = RectI { left: stage.at.left + 200, top: y, right: stage.at.left + 208, bottom: y + 8 };
+            let mut ms = vec![Vec::new(); 9];
+            for i in 0..45usize {
+                let on = i % 2 == 0;
+                let start = Instant::now();
+                if ours {
+                    draw_on(v.content_surface(), &stage.dev.dwrite, &cache, &theme, 1.0, |p| {
+                        if on {
+                            p.round_rect(RectF { x: 0.0, y: 0.0, w: W as f32, h: H as f32 }, 0.0, RED);
+                        }
+                    })
+                    .unwrap();
+                } else {
+                    unsafe {
+                        let (dc, brush) = (GetDC(Some(plain)), CreateSolidBrush(windows::Win32::Foundation::COLORREF(if on { 0xFF } else { 0 })));
+                        FillRect(dc, &windows::Win32::Foundation::RECT { left: 0, top: 0, right: W, bottom: H }, brush);
+                        let _ = (GdiFlush(), DeleteObject(brush.into()), ReleaseDC(Some(plain), dc));
+                    }
+                }
+                while (crate::tools::capture::grab(spot).unwrap().px[2] > 200) != on && start.elapsed() < Duration::from_secs(2) {
+                    wait(0);
+                    unsafe {
+                        let mut m = MSG::default();
+                        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&m);
+                        }
+                    }
+                }
+                if i > 0 {
+                    ms[(i + 8) % 9].push(start.elapsed().as_millis());
+                }
+                wait(PAUSES[i % 9]);
+            }
+            println!("{}", if ours { "ours" } else { "a plain window" });
+            for (pause, ms) in PAUSES.iter().zip(&ms) {
+                println!("  after {pause} ms: seen after {ms:?} ms");
+            }
+        }
+        unsafe { DestroyWindow(plain).unwrap() };
     }
 
     /// Where the memory goes that scrolling takes. Run:

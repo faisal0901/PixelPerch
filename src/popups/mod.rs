@@ -34,12 +34,15 @@ pub enum PopupKind {
     Notification { app: String, title: String, body: String, aumid: String },
     /// Something the Tools tab has done (or couldn't do).
     Note { glyph: char, title: String, detail: String },
+    /// The agent is done (`ok`), or has stopped, and how its answer begins.
+    Agent { ok: bool, detail: String },
 }
 
 const ERROR_MS: u64 = 5000;
 const TIMER_MS: u64 = 8000;
 const REMINDER_MS: u64 = 12_000;
 const LONG_MS: u64 = 3000;
+const AGENT_MS: u64 = 5000;
 
 impl PopupKind {
     /// How long this kind shows; `configured` is `popups.duration_ms`.
@@ -49,6 +52,7 @@ impl PopupKind {
             PopupKind::Timer { .. } => TIMER_MS,
             PopupKind::Reminder { .. } => REMINDER_MS,
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } => LONG_MS,
+            PopupKind::Agent { .. } => AGENT_MS,
             _ => configured,
         }
     }
@@ -57,7 +61,7 @@ impl PopupKind {
     pub fn size(&self) -> SizeClass {
         match self {
             PopupKind::Volume { .. } | PopupKind::Brightness(_) | PopupKind::Mic(_) | PopupKind::Caps(_) => SizeClass::Level,
-            PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } => {
+            PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } | PopupKind::Agent { .. } => {
                 SizeClass::Popup
             },
         }
@@ -196,6 +200,8 @@ pub fn popup_content(k: &PopupKind) -> PopupContent {
             ('\u{EA8F}', head, line, None)
         }
         PopupKind::Note { glyph, title, detail } => (*glyph, title.clone(), detail.clone(), None),
+        PopupKind::Agent { ok: true, detail } => ('\u{E73E}', "Beres".into(), detail.clone(), None),
+        PopupKind::Agent { ok: false, detail } => ('\u{E7BA}', "Berhenti".into(), detail.clone(), None),
     };
     let muted = matches!(k, PopupKind::Volume { muted: true, .. });
     PopupContent { glyph, title, detail, level, muted }
@@ -228,7 +234,12 @@ pub fn draw(p: &mut Painter, r: RectF, k: &PopupKind) {
         return draw_small(p, r, &c);
     }
     let theme = p.theme.clone();
-    let accent = if matches!(k, PopupKind::Error(_)) { Rgba(0xFF, 0x6B, 0x6B, 0xFF) } else { theme.accent };
+    let accent = match k {
+        PopupKind::Error(_) => Rgba(0xFF, 0x6B, 0x6B, 0xFF),
+        PopupKind::Agent { ok: true, .. } => crate::agent::parts::GREEN,
+        PopupKind::Agent { ok: false, .. } => crate::agent::parts::ORANGE,
+        _ => theme.accent,
+    };
     let tile = RectF { x: r.x + 12.0, y: r.y + (r.h - 40.0) / 2.0, w: 40.0, h: 40.0 };
     // A notification shows its app's own picture once it is ready (#24).
     let app = match k {

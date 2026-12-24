@@ -420,7 +420,7 @@ fn idle_fit_scaled(w: f32, tw: f32, dw: f32, mark: f32, gap: f32, pad: f32) -> (
 fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
     match id {
         PanelId::Music => Box::new(MusicPanel::new(tx.clone())),
-        PanelId::Ai => Box::new(crate::ai::panel::AiPanel::default()),
+        PanelId::Ai => Box::new(crate::agent::panel::AgentPanel::new()),
         PanelId::Calendar => Box::new(crate::calendar::panel::CalendarPanel::new(tx)),
         PanelId::Todo => Box::new(crate::todo::panel::TodoPanel::new()),
         PanelId::Notes => Box::new(crate::notes::panel::NotesPanel::new()),
@@ -437,10 +437,12 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
     }
 }
 
-/// The tab the island opens on: a notification's own while one shows.
+/// The tab the island opens on: a notification's own while one shows, and the
+/// agent's once it says that it is done.
 fn tab_on_open(popup: Option<&PopupKind>, ids: &[PanelId], active: usize) -> usize {
     match popup {
         Some(PopupKind::Notification { .. }) => ids.iter().position(|i| *i == PanelId::Notifications).unwrap_or(active),
+        Some(PopupKind::Agent { .. }) => ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(active),
         _ => active,
     }
 }
@@ -923,8 +925,10 @@ impl App {
     /// The size the island takes while closed.
     fn rest_size(&self) -> SizeClass {
         let island = &self.cfg.current.island;
-        let wide_music = island.music_title || (self.cfg.current.music.lyrics && self.cfg.current.music.closed_lyrics);
-        rest_size(self.presence, self.is_live(), island.idle, island.music_line, wide_music)
+        // The thin line is for music alone: an agent's steps are there to be read.
+        let agent = crate::panels::agent_live(&self.panels).is_some();
+        let wide_music = agent || island.music_title || (self.cfg.current.music.lyrics && self.cfg.current.music.closed_lyrics);
+        rest_size(self.presence, self.is_live(), island.idle, island.music_line && !agent, wide_music)
     }
 
     /// Whether music started or ended while closed, for another size, or to
@@ -952,6 +956,7 @@ impl App {
     fn resize_content(&mut self) -> Result<()> {
         let (w, h) = island_size_dip(&self.cfg.current.island, SizeClass::Expanded);
         let s = self.monitor.scale;
+        self.visual.split_content((TAB_ROW_HEIGHT * s).round())?;
         self.visual.resize_content(&self.dev, (w * s).ceil(), (h * s).ceil())
     }
 
@@ -1087,7 +1092,7 @@ impl App {
         let marker = self.tab_slide.frame(Self::now_ms());
         let order: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         let popup_kind = self.popups.current(Self::now_ms()).cloned();
-        let live = self.panels.iter().find_map(|p| p.live());
+        let live = crate::panels::live_of(&self.panels);
         let glow = slim_glow(live.as_ref().map(|l| l.color), self.cfg.current.music.tint);
         // Without a picture there is no colour of its own to take.
         self.follow_music_colour(live.as_ref().filter(|l| l.art.is_some()).map(|l| l.color));
@@ -1131,9 +1136,15 @@ impl App {
                         let r = RectF { x: full.x + LIVE_PAD, y: (full.h - LIVE_ART) / 2.0, w: LIVE_ART, h: LIVE_ART };
                         match &l.art {
                             Some(bmp) => p.image(bmp, r, 7.0),
-                            None => p.icon('\u{E8D6}', r, 13.0, l.color),
+                            // The agent's logo is a layer of its own (`update_bars`).
+                            None if l.detail.is_some() => {}
+                            None => p.icon(l.glyph, r, 13.0, l.color),
                         }
                         match live_middle(size, clock_on) {
+                            _ if l.detail.is_some() => {
+                                let x = r.x + r.w + 8.0;
+                                crate::agent::parts::draw_live(p, RectF { x, w: full.x + full.w - LIVE_PAD - 7.0 - x, ..full }, l, &theme);
+                            }
                             LiveMiddle::Title => draw_live_title(p, live_title_area(full), l, &theme),
                             LiveMiddle::Clock => {
                                 let dot = panels.iter().find_map(|p| p.strip_indicator());
@@ -1316,7 +1327,7 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd()), TIMER_IDLE);
             }
             let live = (self.size == SizeClass::Music && !self.paused && self.presence != Presence::Hidden)
-                .then(|| self.panels.iter().find_map(|p| p.live()))
+                .then(|| crate::panels::live_of(&self.panels))
                 .flatten();
             if let Some(ms) = closed_lyric_delay(self.size, self.paused, self.presence, live.as_ref()) {
                 SetTimer(Some(self.hwnd()), TIMER_LYRIC, ms, None);
@@ -1328,9 +1339,13 @@ impl App {
 
     /// Equaliser bars on the closed pill while something plays.
     fn update_bars(&mut self) {
-        let live = self.panels.iter().find_map(|p| p.live());
+        let live = crate::panels::live_of(&self.panels);
         let show = matches!(self.size, SizeClass::Collapsed | SizeClass::Music) && allows_island_action(self.paused, self.presence);
-        let place = match (show, live) {
+        // An agent's logo turns where a cover would be, in place of the bars.
+        let brand = live.as_ref().filter(|_| show).and_then(|l| l.detail.as_ref()).map(|d| d.brand);
+        let at_work = brand.is_some();
+        self.update_spinner(brand);
+        let place = match (show && !at_work, live) {
             (true, Some(l)) => {
                 let (w, h) = island_size_dip(&self.cfg.current.island, self.size);
                 let sh = crate::layout::shoulder_dip(&self.cfg.current.island, self.size);
@@ -1346,16 +1361,37 @@ impl App {
         }
     }
 
+    fn update_spinner(&mut self, brand: Option<crate::ui::brand::Brand>) {
+        const SIDE: f32 = 18.0;
+        let (w, h) = island_size_dip(&self.cfg.current.island, self.size);
+        let s = self.monitor.scale;
+        let x = crate::layout::shoulder_dip(&self.cfg.current.island, self.size) + LIVE_PAD + (LIVE_ART - SIDE) / 2.0;
+        let x = if crate::i18n::rtl() { w - x - SIDE } else { x };
+        let place = brand.map(|b| ((x * s).round(), ((h - SIDE) / 2.0 * s).round(), (SIDE * s).round(), b as u32));
+        let theme = self.cfg.current.active_theme().clone();
+        let (dev, text) = (&self.dev, &self.text);
+        let done = self.visual.set_spinner(dev, place, crate::ui::hover::animations_on(), |surface| {
+            draw_on(surface, &dev.dwrite, text, &theme, s, |p| {
+                if let Some(b) = brand {
+                    crate::ui::brand::Brands::default().draw(p, b, RectF { x: 0.0, y: 0.0, w: SIDE, h: SIDE });
+                }
+            })
+        });
+        if let Err(e) = done {
+            log::debug(&format!("spinner failed: {e}"));
+        }
+    }
+
     /// Gives an event to every panel; redraws if any of them changed.
     fn route_to_panels(&mut self, e: &AppEvent) {
         let hwnd = self.tx.hwnd();
-        let before = self.panels.iter().find_map(|p| p.live()).map(|l| l.color);
+        let before = crate::panels::live_of(&self.panels).map(|l| l.color);
         let mut changed = false;
         for p in self.panels.iter_mut() {
             let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd, dev: &self.dev };
             changed |= p.on_event(e, &mut ctx);
         }
-        let after = self.panels.iter().find_map(|p| p.live()).map(|l| l.color);
+        let after = crate::panels::live_of(&self.panels).map(|l| l.color);
         // About to change size: drawn again once it has.
         if !self.rest_changed() {
             if needs_redraw(self.size, changed, before, after) {
@@ -1496,9 +1532,14 @@ impl App {
         if !matches!(self.tab_drag, Some((_, _, true))) {
             self.tab_slide.start(self.active, idx, Self::now_ms());
         }
+        // From the side its tab is on.
+        let from = if (idx > self.active) == crate::i18n::rtl() { -1.0 } else { 1.0 };
         self.active = idx;
         self.with_active(|p, ctx| p.on_open(ctx));
         self.redraw();
+        if self.size == SizeClass::Expanded && crate::ui::hover::animations_on() {
+            let _ = self.visual.enter(from, self.monitor.scale);
+        }
     }
 
     /// Moves the pressed tab to the place under the pointer.
@@ -1691,6 +1732,7 @@ impl App {
                 self.push_popup(PopupKind::Wifi { name, connected });
             }
             AppEvent::Media(_)
+            | AppEvent::Players(_)
             | AppEvent::Lyrics { .. }
             | AppEvent::Weather { .. }
             | AppEvent::Places { .. }
@@ -1705,6 +1747,7 @@ impl App {
             | AppEvent::ClipboardChanged
             | AppEvent::Notifications(_)
             | AppEvent::NotificationAccess(_)
+            | AppEvent::Agent(_)
             | AppEvent::Controls(_) => self.route_to_panels(&e),
             AppEvent::Volume { .. }
             | AppEvent::MicMuted(_)
@@ -2903,6 +2946,247 @@ fn music_colour(live: Option<crate::config::Rgba>, on: bool, size: SizeClass) ->
 mod tests {
     use super::*;
 
+    /// When each tab's content has come to rest after it was picked: what
+    /// changes later than its entrance looks as if it popped up. NP_CONFIG and
+    /// the rest as in `live_typing`.
+    #[test]
+    #[ignore = "opens an island for some seconds and reads its pixels"]
+    fn live_turning_the_tabs() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let wait = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        wait(1500);
+        app().expand();
+        app().held_until = Some(u64::MAX);
+        wait(900);
+        for id in app().panels.iter().map(|p| p.id()).collect::<Vec<_>>().into_iter().cycle().skip(1).take(app().panels.len() * 2) {
+            let s = app().monitor.scale;
+            let at = app().target_rect;
+            let area = RectI { left: at.left + (20.0 * s) as i32, top: at.top + (46.0 * s) as i32, right: at.right - (20.0 * s) as i32, bottom: at.bottom - (6.0 * s) as i32 };
+            let see = || tools::capture::grab(area).unwrap().px;
+            let start = std::time::Instant::now();
+            app().select_tab(id);
+            let blocked = start.elapsed().as_millis();
+            let (mut last, mut late) = (see(), Vec::new());
+            while start.elapsed().as_millis() < 1500 {
+                wait(1);
+                let now = see();
+                let changed = now.chunks_exact(4).zip(last.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24)).count() * 1000 / (now.len() / 4);
+                // A clock's second hand or a wave is no pop.
+                if start.elapsed().as_millis() > 330 && changed >= 8 {
+                    late.push((start.elapsed().as_millis(), changed as f32 / 10.0));
+                }
+                last = now;
+            }
+            late.truncate(6);
+            println!("{id:?}: picked in {blocked} ms; changed later (ms, % of it): {late:?}");
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The closed island while an agent is at work, and its popup afterwards:
+    /// what the screen shows of it goes to NP_SHOTS. Claude Code is asked for
+    /// real, unless its address is set to another.
+    #[test]
+    #[ignore = "opens an island, starts Claude Code and takes pictures of the screen"]
+    fn live_closed_island_while_the_agent_works() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let wait = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        // The copy in use has these already.
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key) = Default::default();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        wait(1200);
+        app().expand();
+        app().held_until = Some(u64::MAX);
+        app().select_tab(PanelId::Ai);
+        wait(500);
+        let s = app().monitor.scale;
+        let (w, _) = island_size_dip(&app().cfg.current.island, SizeClass::Expanded);
+        assert!(app().with_active(|p, ctx| p.on_press(w / 2.0, 193.0, ctx)));
+        app().with_active(|p, ctx| {
+            for c in "hai\r".chars() {
+                p.on_char(c, ctx);
+            }
+        });
+        let take = |name: &str| {
+            let r = app().target_rect;
+            let shot = tools::capture::grab(RectI { left: r.left - 12, top: r.top, right: r.right + 12, bottom: r.bottom + 12 }).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("closed-{name}-{}x{}.raw", r.width() + 24, r.height() + 12)), shot.px).unwrap();
+            }
+        };
+        app().redraw();
+        wait(900);
+        take("0-open");
+        app().collapse();
+        let start = std::time::Instant::now();
+        let mut seen = std::collections::BTreeSet::new();
+        while start.elapsed().as_secs() < 12 {
+            wait(120);
+            let live = crate::panels::agent_live(&app().panels).map(|l| l.title);
+            let popup = app().popups.current(App::now_ms()).filter(|k| matches!(k, PopupKind::Agent { .. })).map(|_| "popup".to_string());
+            if let Some(what) = popup.or(live)
+                && seen.insert(what.clone())
+            {
+                // The island springs to its new size first.
+                wait(800);
+                println!("{what}, at {:.0}% of the screen's scale", s * 100.0);
+                take(&format!("{}-{}", seen.len(), what.trim_end_matches('…')));
+            }
+        }
+        assert!(seen.contains("popup"), "{seen:?}");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// How long a typed letter takes until it is seen, in the whole app. With
+    /// NP_CONFIG, a config.toml to do it with; with NP_AGENT also while Claude
+    /// Code works (for real, unless its address is set to another). Nothing is typed into other
+    /// windows: the letters are posted to the island alone. Run:
+    /// cargo test live_typing -- --ignored --nocapture
+    #[test]
+    #[ignore = "opens an island for some seconds and reads its pixels"]
+    fn live_typing() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let pump = || {
+            let mut m = MSG::default();
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+        };
+        let wait = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        wait(1500);
+        for (id, y, busy) in [(PanelId::Notes, 150.0, false), (PanelId::Ai, 193.0, false), (PanelId::Ai, 193.0, true)] {
+            if busy && std::env::var_os("NP_AGENT").is_none() {
+                continue;
+            }
+            app().expand();
+            app().held_until = Some(u64::MAX);
+            app().select_tab(id);
+            wait(900);
+            let s = app().monitor.scale;
+            let (w, h) = island_size_dip(&app().cfg.current.island, SizeClass::Expanded);
+            if !app().with_active(|p, ctx| p.on_press(w / 2.0, y, ctx)) {
+                println!("{id:?}: no box there");
+                continue;
+            }
+            app().redraw();
+            wait(300);
+            if busy {
+                app().with_active(|p, ctx| "hai\r".chars().for_each(|c| {
+                    p.on_char(c, ctx);
+                }));
+                wait(1500);
+                app().with_active(|p, ctx| p.on_press(w / 2.0, h - 28.0, ctx));
+            }
+            let at = app().target_rect;
+            let area = RectI { left: at.left + (20.0 * s) as i32, top: at.top + (46.0 * s) as i32, right: at.left + ((w - 20.0) * s) as i32, bottom: at.top + ((h - 6.0) * s) as i32 };
+            let see = || tools::capture::grab(area).unwrap().px;
+            let (mut handled, mut seen, mut redrawn, mut slow, mut looks) = (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new());
+            const PAUSES: [u64; 9] = [70, 500, 120, 900, 250, 350, 85, 700, 180];
+            for k in 0..45u64 {
+                let before = see();
+                let start = std::time::Instant::now();
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(if k % 7 == 5 { 32 } else { 97 + k as usize % 20 }), LPARAM(0)) };
+                pump();
+                handled.push(start.elapsed().as_secs_f32() * 1000.0);
+                // A space moves the caret, so it is seen too.
+                loop {
+                    let look = std::time::Instant::now();
+                    let same = see() == before;
+                    looks.push(look.elapsed().as_secs_f32() * 1000.0);
+                    if !same || start.elapsed().as_millis() >= 1500 {
+                        break;
+                    }
+                    pump();
+                }
+                seen.push(start.elapsed().as_secs_f32() * 1000.0);
+                if seen[k as usize] > 30.0 {
+                    slow.push((PAUSES[(k as usize + 8) % 9], k % 7 == 5, seen[k as usize].round()));
+                }
+                let hits = app().hits.as_ptr();
+                // Quick, and with the pauses people make.
+                wait(PAUSES[k as usize % 9]);
+                redrawn += usize::from(app().hits.as_ptr() != hits);
+            }
+            looks.sort_by(f32::total_cmp);
+            println!("  slow (pause before it, a space, ms): {slow:?}; a look: {:.1} middle, {:.1} worst", looks[looks.len() / 2], looks[looks.len() - 1]);
+            for v in [&mut handled, &mut seen] {
+                v.sort_by(f32::total_cmp);
+            }
+            let of = |v: &[f32]| format!("{:.1} middle, {:.1} worst tenth, {:.1} worst", v[22], v[40], v[44]);
+            println!("{id:?}, busy {busy}: handled ms: {}; seen ms: {}; drawn again without a key after {redrawn} of 45", of(&handled), of(&seen));
+            app().with_active(|p, ctx| p.on_close(ctx));
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
     /// The whole app for real, opened, its tabs turned quickly, and closed:
     /// what each step does to the memory. Nothing of the installed app's is
     /// touched: the dock, the keys and the popups are off, and the data goes
@@ -3106,6 +3390,8 @@ mod tests {
     fn closed_music_subtitle_prefers_lyric_and_falls_back_to_artist() {
         let mut live = crate::panels::Live {
             art: None,
+            detail: None,
+            glyph: '\u{E8D6}',
             color: crate::config::Rgba(0xFF, 0xFF, 0xFF, 0xFF),
             playing: true,
             title: "Song".into(),
@@ -3124,6 +3410,8 @@ mod tests {
     fn closed_lyric_timer_only_arms_while_closed_visible_and_playing() {
         let live = crate::panels::Live {
             art: None,
+            detail: None,
+            glyph: '\u{E8D6}',
             color: crate::config::Rgba(0xFF, 0xFF, 0xFF, 0xFF),
             playing: true,
             title: "Song".into(),

@@ -44,6 +44,32 @@ thread from `net::spawn` (COM ready, multithreaded) and answers with an
 frame. Content is drawn with Direct2D and DirectWrite through `Painter`
 (`src/ui/painter.rs`), in DIPs, only when something changed. While drawing,
 panels push `HitRegion`s; clicks are matched against those.
+Another tab's content slides and fades in below the row of tabs
+(`split_content` and `enter` in `island.rs`): two visuals show one drawing, and
+Windows moves the lower one. `live_turning_the_tabs` says which tabs hold the
+island up when picked, or still change after their entrance.
+
+**The Agent tab** (`src/agent/`, this fork's own) stands where the AI tab was
+(`PanelId::Ai`). `run.rs` starts `claude -p --output-format stream-json`, or
+Google's `agy -p` for a Gemini model, in the user's folder, in a job that ends with the app; the task goes in through stdin,
+never on the command line. `stream.rs` turns each line into steps and is tested
+against `talk.jsonl`, recorded from the real program; `agy.rs` does the same for
+`agy` (`agy.jsonl`). `agy` must keep its rule against commands (`SETTINGS`): it
+can't ask, and without the rule a refused command ends the turn with no answer.
+Both are run as installed, with the user's own login; their tokens are never
+read. `models.rs` lists what there is to pick, Gemini's from `agy models`. `panel.rs` shows it as a
+chat, from the pieces in `parts.rs` and with the answers' bold words, code and
+lists read by `markdown.rs`; steps that follow each other are one row, of which
+only the one under way is shown in full. What the user writes meanwhile waits for its turn. Files (picked, or pasted
+with Ctrl+V) are copied by `files.rs` into `data\agent-files\<conversation>`, the
+only other folder Claude Code may look into (`--add-dir`), and named in the
+prompt as `@"path"`; the copies go with the conversation. Its words come piece by
+piece (`--include-partial-messages`); rows, scroll and words ease to their place
+(`eased`, `revealed` in `panel.rs`) while it works. On the closed island an
+agent at work goes before music (`panels::live_of`), never as the thin line, and
+Windows turns its logo (`set_spinner`). A new look is drawn up on the owner's
+design canvas first. Its words are Indonesian
+only, not in `i18n`. The fork looks for no updates (`FORK` in `update/mod.rs`).
 
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,
 `on_open`, `on_close`, `on_action`, `on_event`, and more with defaults
@@ -456,6 +482,10 @@ When trying things in the running app on somebody's PC:
 
 ## Pitfalls that cost time before
 
+- **Draw on a GPU that has a screen** (`pick` in `render/device.rs`). On a laptop
+  whose screen is switched to its NVIDIA GPU, the Intel one dozes off a quarter of
+  a second after a drawing, and the next is seen up to half a second late: typing
+  felt broken while every drawing took 2 ms. `live_typing` in `app.rs` measures it.
 - Setting a composition property plainly is ignored while a spring still runs on
   it (nearly a second), even after `StopAnimation`. Put things in place with
   `at_once2`/`at_once3` (`render/island.rs`), and set the plain value too: a

@@ -11,7 +11,9 @@ use crate::config::Rgba;
 use crate::layout::RectF;
 use crate::music::panel::app_name;
 use crate::render::device::RenderDevice;
-use crate::taskbar::icons::{opens, shell_icon};
+use crate::events::{AppEvent, EventSender};
+use crate::render::image::upload_pbgra;
+use crate::taskbar::icons::{icon_pixels, opens};
 use crate::taskbar::pins;
 use crate::ui::brand::{Brand, Brands};
 use crate::ui::hit::{Action, HitRegion};
@@ -122,8 +124,36 @@ fn start_menu(player: &str) -> Option<String> {
     shortcut_in(["ProgramData", "APPDATA"].into_iter().filter_map(folder).collect(), player)
 }
 
-pub fn places(dev: &RenderDevice, player: &str, pinned: &[String], icons_only: bool) -> Vec<Place> {
-    let mut known = pinned.to_vec();
+/// A place that was found, its icon not yet with the graphics device.
+#[derive(Debug)]
+pub struct Found {
+    name: String,
+    target: String,
+    icon: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Looks for the places on a thread of its own: going through the Start menu
+/// and reading icons takes a tenth of a second, and the island stood still
+/// for it each time the tab was opened. `AppEvent::Players` brings them.
+pub fn look(tx: &EventSender, cfg: &crate::config::Config) {
+    let (tx, player, pinned) = (tx.clone(), cfg.music.player.clone(), cfg.taskbar.pinned.clone().unwrap_or_default());
+    crate::net::spawn("players", move || tx.send(AppEvent::Players(find(&player, pinned))));
+}
+
+/// What was found, ready to be drawn.
+pub fn places(dev: &RenderDevice, found: &[Found], icons_only: bool) -> Vec<Place> {
+    found
+        .iter()
+        .map(|f| Place {
+            icon: f.icon.as_ref().and_then(|(w, h, px)| upload_pbgra(dev, *w, *h, px).ok()),
+            name: (!icons_only).then(|| f.name.clone()),
+            target: f.target.clone(),
+        })
+        .collect()
+}
+
+fn find(player: &str, pinned: Vec<String>) -> Vec<Found> {
+    let mut known = pinned;
     let mut player = player;
     // Neither the Applications folder nor the pins know every player: Spotify
     // from its website is only in the Start menu (#261).
@@ -137,11 +167,7 @@ pub fn places(dev: &RenderDevice, player: &str, pinned: &[String], icons_only: b
     }
     choose(opens, player, &known)
         .into_iter()
-        .map(|(name, target)| Place {
-            icon: if logo(&target).is_some() { None } else { shell_icon(dev, &target, ICON_PX).ok() },
-            name: (!icons_only).then_some(name),
-            target,
-        })
+        .map(|(name, target)| Found { icon: if logo(&target).is_some() { None } else { icon_pixels(&target, ICON_PX).ok() }, name, target })
         .collect()
 }
 
@@ -303,6 +329,19 @@ mod tests {
         assert_eq!(find("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), None);
         assert_eq!((find("vlc.exe"), find("exe"), find("")), (None, None, None));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The shell hands out icons on such a thread as well.
+    #[test]
+    #[ignore = "looks at the music apps of this PC"]
+    fn live_places_are_found_on_a_thread_of_their_own() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::net::spawn("players", move || tx.send(find("", Vec::new())).unwrap());
+        for f in rx.recv().unwrap() {
+            let drawn = f.icon.as_ref().map(|i| (i.0, i.1, i.2.chunks_exact(4).filter(|p| p[3] > 0).count()));
+            println!("{}: icon (width, height, pixels in it) {drawn:?}", f.name);
+            assert!(logo(&f.target).is_some() || drawn.is_some_and(|d| d.2 > 50), "{}", f.name);
+        }
     }
 
     #[test]

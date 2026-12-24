@@ -4,6 +4,7 @@
 
 #[macro_use]
 mod i18n;
+mod agent;
 mod ai;
 mod app;
 mod autostart;

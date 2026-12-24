@@ -623,7 +623,7 @@ impl Panel for MusicPanel {
 
     fn on_open(&mut self, ctx: &mut Ctx) {
         if self.snap.is_none() {
-            self.places = empty::places(ctx.dev, &ctx.cfg.music.player, ctx.cfg.taskbar.pinned.as_deref().unwrap_or_default(), ctx.cfg.music.icons_only);
+            empty::look(ctx.tx, ctx.cfg);
         }
     }
 
@@ -747,12 +747,16 @@ impl Panel for MusicPanel {
                 let before = std::mem::replace(&mut self.snap, snap.clone());
                 if let (Some(s), None) = (before, snap) {
                     self.last = Some(empty::Last { title: s.title, artist: s.artist, art: self.art.clone() });
-                    self.places = empty::places(ctx.dev, &ctx.cfg.music.player, ctx.cfg.taskbar.pinned.as_deref().unwrap_or_default(), ctx.cfg.music.icons_only);
+                    empty::look(ctx.tx, ctx.cfg);
                 }
                 self.update_art(ctx);
                 self.maybe_fetch_lyrics(ctx);
                 self.refresh_volume();
                 true
+            }
+            AppEvent::Players(found) => {
+                self.places = empty::places(ctx.dev, found, ctx.cfg.music.icons_only);
+                self.snap.is_none()
             }
             AppEvent::Volume { level, muted, .. } => {
                 // The master volume moved; the row shows the player's own
@@ -817,6 +821,8 @@ impl Panel for MusicPanel {
         };
         Some(Live {
             art: self.art.clone(),
+            detail: None,
+            glyph: '\u{E8D6}',
             color: self.art_accent.unwrap_or(Rgba(0xFF, 0xFF, 0xFF, 0xFF)),
             playing: true,
             title: s.title.clone(),

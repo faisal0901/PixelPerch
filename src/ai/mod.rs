@@ -2,6 +2,8 @@
 //! (#27), apps on this PC or websites. A tile only opens the page or starts
 //! the app; PixelPerch itself sends them nothing.
 
+// The Agent tab (`crate::agent`) took its place; `make_panel` in app.rs has it back.
+#[allow(dead_code)]
 pub mod panel;
 
 use crate::config::{AiApp, AiCfg};
