@@ -78,6 +78,15 @@ pub enum Line {
     Note(String),
     /// With one level there is nothing more to pick.
     Model { name: String, levels: Vec<Level> },
+    /// Claude with a team; the levels are who can lead.
+    Team { about: String, levels: Vec<Level> },
+}
+
+/// The row for a team of `members`, led by `lead`.
+pub fn team(lead: &str, members: usize) -> Line {
+    let level = |id: &str, name: &str, about| Level { name: name.into(), about, pick: Pick { engine: Engine::Claude, model: id.into(), effort: String::new() } };
+    let name = if lead == "sonnet" { "Sonnet" } else { "Opus" };
+    Line::Team { about: format!("{name} + {members} agent"), levels: vec![level("opus", "Claude Opus", "teliti"), level("sonnet", "Claude Sonnet", "cepat")] }
 }
 
 fn about(effort: &str) -> &'static str {
@@ -186,6 +195,7 @@ mod tests {
             .map(|l| match l {
                 Line::Title(t) => format!("[{}]", t.split(' ').next().unwrap()),
                 Line::Note(n) => format!("({n})"),
+                Line::Team { about, .. } => about.clone(),
                 Line::Model { name, levels } => format!("{name} {}", levels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join("/")),
             })
             .collect()

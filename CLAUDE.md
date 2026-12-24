@@ -69,7 +69,16 @@ piece (`--include-partial-messages`); rows, scroll and words ease to their place
 agent at work goes before music (`panels::live_of`), never as the thin line, and
 Windows turns its logo (`set_spinner`). A new look is drawn up on the owner's
 design canvas first. Its words are Indonesian
-only, not in `i18n`. The fork looks for no updates (`FORK` in `update/mod.rs`).
+only, not in `i18n`.
+With "Orchestrator" picked, Claude leads a team (`team.rs`): the lead gets one
+tool, `kerjakan`, from a small MCP server on 127.0.0.1 (`Desk`) that answers
+only to a token made for that run, kept in a file and never on a command line.
+Each task is a run of its own (`run::work`), the tasks of one call at the same
+time, and all of them end with the desk. Only Opus or Sonnet may lead
+(`Team::lead`): Google's terms don't allow a Gemini to be driven the other way
+round. A member can't run commands or start helpers; one that only reads can't
+change files either (`HELPERS` and `CHANGES` in `run.rs`). `live_team` shows a
+whole team at work, and with NP_STOP that nothing is left running. The fork looks for no updates (`FORK` in `update/mod.rs`).
 
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,
 `on_open`, `on_close`, `on_action`, `on_event`, and more with defaults

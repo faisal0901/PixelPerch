@@ -18,11 +18,17 @@ use super::agy;
 use super::files::Attached;
 use super::models::Engine;
 use super::stream::{self, Update};
+use super::team::{self, Crew};
 use crate::events::{AppEvent, EventSender};
 use crate::log;
 use crate::net;
 use crate::tools::libre::Job;
 
+/// What could change something: not for one that only reads. Commands too, as
+/// the user's own settings may allow some that write.
+const CHANGES: &str = "Edit,Write,NotebookEdit,Bash,PowerShell";
+/// Not for a member: helpers of its own would be work nobody counts or shows.
+const HELPERS: &str = "Agent,Task,Workflow,ScheduleWakeup";
 /// Of what it complains about, this much is kept.
 const MOST_ERRORS: u64 = 4000;
 
@@ -31,6 +37,8 @@ pub enum News {
     Said { run: u64, update: Update },
     /// The process is gone; why, when it says so.
     Ended { run: u64, why: String },
+    /// A member of the team of `run` gets on with its task, the `call`th.
+    Crew { run: u64, call: u64, what: Crew },
     /// A folder was picked in Windows' dialog.
     Folder(PathBuf),
     /// Files were.
@@ -39,6 +47,16 @@ pub enum News {
     File(Attached),
     /// What Antigravity offers, or why that is not known, and how much is left.
     Models { models: Result<Vec<agy::Model>, String>, left: Option<String> },
+}
+
+/// What it may do with the files of the folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Edit,
+    /// Only makes a plan, and changes nothing.
+    Plan,
+    /// Does its task, and changes nothing.
+    Read,
 }
 
 pub struct Task {
@@ -52,14 +70,17 @@ pub struct Task {
     pub model: String,
     /// What `--effort` gets; empty: the model's own.
     pub effort: String,
-    /// Only makes a plan, and changes nothing.
-    pub plan: bool,
+    pub leave: Leave,
     /// The conversation to go on with.
     pub resume: Option<String>,
+    /// The way to its team's desk, for one that leads.
+    pub desk: Option<PathBuf>,
+    /// One of a team: works by itself, with none of the user's other tools.
+    pub member: bool,
 }
 
 #[derive(Default)]
-struct Hold {
+pub(super) struct Hold {
     stopped: bool,
     job: Option<Job>,
 }
@@ -72,10 +93,15 @@ pub struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Ok(mut h) = self.hold.lock() {
-            h.stopped = true;
-            h.job = None;
-        }
+        stop(&self.hold);
+    }
+}
+
+/// Ends what it holds, now or as soon as it begins.
+pub(super) fn stop(hold: &Mutex<Hold>) {
+    if let Ok(mut h) = hold.lock() {
+        h.stopped = true;
+        h.job = None;
     }
 }
 
@@ -107,7 +133,20 @@ fn arguments(t: &Task) -> Vec<&str> {
             a = vec!["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
             // This one takes all that follows up to the next flag.
             a.extend(files.iter().flat_map(|d| ["--add-dir", d]));
-            a.extend(["--permission-mode", if t.plan { "plan" } else { "acceptEdits" }]);
+            if let Some(desk) = t.desk.as_deref().and_then(|d| d.to_str()) {
+                a.extend(["--mcp-config", desk, "--allowedTools", team::TOOL]);
+            }
+            if t.member {
+                a.extend(["--strict-mcp-config", "--disallowedTools", HELPERS]);
+            }
+            if t.leave == Leave::Read {
+                a.extend(["--disallowedTools", CHANGES]);
+            }
+            a.extend(["--permission-mode", match t.leave {
+                Leave::Edit => "acceptEdits",
+                Leave::Plan => "plan",
+                Leave::Read => "default",
+            }]);
             a.extend(model.iter().flat_map(|m| ["--model", m]));
             a.extend(Some(t.effort.as_str()).filter(|e| plain(e)).iter().flat_map(|e| ["--effort", e]));
             a.extend(resume.iter().flat_map(|id| ["--resume", id]));
@@ -115,7 +154,7 @@ fn arguments(t: &Task) -> Vec<&str> {
         Engine::Agy => {
             // Its shared server would end with our job, under other sessions.
             a = vec!["--output-format", "stream-json", "--input-format", "stream-json", "--no-server", "--settings", agy::SETTINGS];
-            a.extend(["--mode", if t.plan { "plan" } else { "accept-edits" }]);
+            a.extend(["--mode", if t.leave == Leave::Edit { "accept-edits" } else { "plan" }]);
             a.extend(files.iter().flat_map(|d| ["--add-dir", d]));
             a.extend(model.iter().flat_map(|m| ["--model", m]));
             a.extend(resume.iter().flat_map(|id| ["--conversation", id]));
@@ -130,13 +169,15 @@ pub fn start(id: u64, task: Task, tx: EventSender) -> Run {
     let hold = Arc::new(Mutex::new(Hold::default()));
     let theirs = hold.clone();
     net::spawn("agent", move || {
-        let why = work(id, task, &tx, &theirs).err().unwrap_or_default();
+        let mut say = |update| tx.send(AppEvent::Agent(News::Said { run: id, update }));
+        let why = work(task, &theirs, &mut say).err().unwrap_or_default();
         tx.send(AppEvent::Agent(News::Ended { run: id, why }));
     });
     Run { id, hold }
 }
 
-fn work(id: u64, task: Task, tx: &EventSender, hold: &Mutex<Hold>) -> Result<(), String> {
+/// Runs it to its end; what it says goes to `say`.
+pub(super) fn work(task: Task, hold: &Mutex<Hold>, say: &mut dyn FnMut(Update)) -> Result<(), String> {
     let engine = task.engine;
     let name = engine.program();
     let program = program(engine).ok_or_else(|| {
@@ -155,6 +196,8 @@ fn work(id: u64, task: Task, tx: &EventSender, hold: &Mutex<Hold>) -> Result<(),
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW.0)
+        // The team may take its time (ms).
+        .env("MCP_TOOL_TIMEOUT", "7200000")
         .spawn()
         .map_err(|e| says(&e))?;
     if let Err(e) = job.add(&child) {
@@ -193,9 +236,7 @@ fn work(id: u64, task: Task, tx: &EventSender, hold: &Mutex<Hold>) -> Result<(),
             Engine::Claude => stream::read(&said, &folder),
             Engine::Agy => reader.read(&said, &folder),
         };
-        for update in updates {
-            tx.send(AppEvent::Agent(News::Said { run: id, update }));
-        }
+        updates.into_iter().for_each(&mut *say);
         line.clear();
     }
     let how = child.wait().map_err(|e| says(&e))?;
@@ -252,14 +293,14 @@ mod tests {
     use super::*;
 
     fn task(model: &str, resume: Option<&str>) -> Task {
-        Task { engine: Engine::Claude, prompt: "\" & del".into(), folder: PathBuf::new(), files: None, model: model.into(), effort: String::new(), plan: true, resume: resume.map(String::from) }
+        Task { engine: Engine::Claude, prompt: "\" & del".into(), folder: PathBuf::new(), files: None, model: model.into(), effort: String::new(), leave: Leave::Plan, resume: resume.map(String::from), desk: None, member: false }
     }
 
     #[test]
     fn the_task_is_never_on_the_command_line() {
         let t = task("opus", Some("c323468c-3d27"));
         assert_eq!(arguments(&t).join(" "), "-p --output-format stream-json --verbose --include-partial-messages --permission-mode plan --model opus --resume c323468c-3d27");
-        let t = Task { effort: "xhigh".into(), plan: false, ..task("opus", None) };
+        let t = Task { effort: "xhigh".into(), leave: Leave::Edit, ..task("opus", None) };
         assert!(arguments(&t).join(" ").ends_with("--permission-mode acceptEdits --model opus --effort xhigh"));
         assert!(!arguments(&task("", None)).contains(&"--model"));
         // The flag for the files takes more than one folder: another flag has to end it.
@@ -278,7 +319,18 @@ mod tests {
         assert_eq!(a[a.iter().position(|x| *x == "--settings").unwrap() + 1], agy::SETTINGS);
         assert!(!a.iter().any(|x| x.contains("skip-permissions") || x.contains("& del")));
         assert!(a.join("|").ends_with(r"--mode|plan|--add-dir|C:\bag|--model|gemini-4-hydrogen-low|--conversation|507642bd-b794|-p|"));
-        assert!(arguments(&Task { plan: false, ..t }).join("|").contains("--mode|accept-edits"));
+        assert!(arguments(&Task { leave: Leave::Read, ..t }).join("|").contains("--mode|plan"));
+        let t = Task { engine: Engine::Agy, leave: Leave::Edit, ..task("x", None) };
+        assert!(arguments(&t).join("|").contains("--mode|accept-edits"));
+    }
+
+    #[test]
+    fn a_member_that_only_reads_can_not_change_anything() {
+        let t = Task { leave: Leave::Read, member: true, ..task("haiku", None) };
+        assert!(arguments(&t).join("|").contains("--strict-mcp-config|--disallowedTools|Agent,Task,Workflow,ScheduleWakeup|--disallowedTools|Edit,Write,NotebookEdit,Bash,PowerShell|--permission-mode|default"));
+        // The lead knows the way to its team, and the token is not on the command line.
+        let t = Task { desk: Some(r"C:\d\tim.json".into()), leave: Leave::Edit, ..task("opus", None) };
+        assert!(arguments(&t).join("|").contains(r"--mcp-config|C:\d\tim.json|--allowedTools|mcp__tim__kerjakan|--permission-mode|acceptEdits"));
     }
 
     #[test]
@@ -299,7 +351,7 @@ mod tests {
             prompt = format!("{prompt}\n\n{}", crate::agent::files::mention(&a.copy.unwrap()));
         }
         let files = Some(bag.path().to_path_buf()).filter(|d| d.is_dir());
-        let t = Task { prompt, folder: std::env::temp_dir(), files, engine, model: agy.unwrap_or("haiku".into()), effort: String::new(), plan: true, resume: std::env::var("NP_RESUME").ok() };
+        let t = Task { prompt, folder: std::env::temp_dir(), files, engine, model: agy.unwrap_or("haiku".into()), effort: String::new(), leave: Leave::Plan, resume: std::env::var("NP_RESUME").ok(), desk: None, member: false };
         let _run = start(1, t, tx);
         for e in rx {
             println!("{e:?}");

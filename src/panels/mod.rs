@@ -244,8 +244,11 @@ pub fn agent_live(panels: &[Box<dyn Panel>]) -> Option<Live> {
 /// What a step works on, and the lines it has added and taken away.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveDetail {
-    /// Whose logo turns beside it.
-    pub brand: crate::ui::brand::Brand,
+    /// Whose logo turns beside it; with a team their faces stand there.
+    pub brand: Option<crate::ui::brand::Brand>,
+    pub team: Vec<(String, crate::config::Rgba)>,
+    /// How many of the team are done.
+    pub count: String,
     pub what: String,
     pub added: usize,
     pub removed: usize,

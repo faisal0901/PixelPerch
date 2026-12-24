@@ -12,9 +12,10 @@ use super::files::{self, Attached, Bag, Source};
 use super::agy::Model;
 use super::markdown;
 use super::models::{self, Engine, Level, Line, Pick};
-use super::parts::{APART, Bubble, CLAY, CODE_H, Chip, GREEN, Message, ORANGE, OVER, SAID, STEP_H, TILE_H, draw_code, draw_step, draw_tiles, faint, measure, raised, summary};
-use super::run::{self, News, Run, Task};
+use super::parts::{COLORS, GLYPH_TEAM, draw_faces, APART, Bubble, CLAY, CODE_H, Chip, GREEN, Message, ORANGE, OVER, SAID, STEP_H, TILE_H, draw_code, draw_step, draw_tiles, faint, measure, raised, summary};
+use super::run::{self, Leave, News, Run, Task};
 use super::stream::{self, Kind, State, Step, Update};
+use super::team::{self, Crew, Desk, Member, Team};
 use crate::clipboard::watch::{self, Captured};
 use crate::config::{Rgba, data_dir};
 use crate::controls::system;
@@ -25,12 +26,16 @@ use crate::log;
 use crate::panels::{Ctx, Live, LiveDetail, Panel, PanelId};
 use crate::popups::PopupKind;
 use crate::render::image::upload_pbgra;
-use crate::ui::brand::Brands;
+use crate::ui::brand::{Brand, Brands};
+use crate::ui::field::Field;
 use crate::ui::glide::now_ms;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::hover::animations_on;
 use crate::ui::painter::{Align, Painter, TextStyle};
 use crate::ui::textbox::TextBox;
+
+mod team_pages;
+use team_pages::Work;
 
 /// How free the agent is: (as it is kept, its name).
 const MODES: [(&str, &str); 2] = [("acceptEdits", "Boleh edit"), ("plan", "Rencana dulu")];
@@ -130,6 +135,16 @@ pub enum AgentAction {
     Step(usize),
     New,
     Editor,
+    /// The team: to its page, who leads, one member, one more, one less, what it
+    /// may do, and to work with it.
+    Team,
+    Lead(&'static str),
+    Member(usize),
+    AddMember,
+    DropMember,
+    May(bool),
+    UseTeam,
+    Back,
     /// Beside the rows of what is open.
     Nothing,
 }
@@ -139,6 +154,8 @@ enum Page {
     #[default]
     Write,
     Task,
+    Team,
+    Member(usize),
 }
 
 /// Kept in `data\agent.json`.
@@ -150,6 +167,9 @@ struct Kept {
     effort: String,
     /// What Antigravity offered last, to be there at once the next time.
     offered: Vec<Model>,
+    /// Works with the team, and not with the model.
+    together: bool,
+    team: Team,
     mode: String,
     /// The last one used first.
     folders: Vec<PathBuf>,
@@ -170,6 +190,8 @@ enum Item {
     Said(String),
     /// One after the other, by their places in `steps`.
     Steps(Vec<usize>),
+    /// Tasks for the team, by their places in `works`.
+    Crew(Vec<usize>),
     /// How it ended when it didn't end well; whether that is a complaint.
     Note(String, bool),
 }
@@ -212,6 +234,16 @@ pub struct AgentPanel {
     /// Sent before all of it was copied: goes off as soon as it is.
     eager: bool,
     run: Option<Run>,
+    /// Where the team gets its tasks, while the lead works.
+    desk: Option<Desk>,
+    works: Vec<Work>,
+    /// The page before the team's.
+    before: Page,
+    /// What is typed about a member, and where.
+    name: Field,
+    job: TextBox,
+    name_at: RectF,
+    job_at: RectF,
     /// The conversation's files (after `run`: it ends first, and lets go of them).
     bag: Option<Bag>,
     runs: u64,
@@ -302,18 +334,42 @@ impl AgentPanel {
     }
 
     fn picked(&self) -> Pick {
+        if let Page::Member(i) = self.page
+            && let Some(m) = self.kept.team.members.get(i)
+        {
+            return m.pick();
+        }
+        if self.kept.together {
+            return Pick { engine: Engine::Claude, model: self.kept.team.lead().into(), effort: String::new() };
+        }
         Pick { engine: self.kept.engine, model: self.kept.model.clone(), effort: self.kept.effort.clone() }
     }
 
     fn pick(&mut self, p: Pick) {
-        (self.kept.engine, self.kept.model, self.kept.effort) = (p.engine, p.model, p.effort);
+        match self.page {
+            Page::Member(i) => {
+                if let Some(m) = self.kept.team.members.get_mut(i) {
+                    (m.engine, m.model, m.effort) = (p.engine, p.model, p.effort);
+                }
+            }
+            _ => {
+                (self.kept.engine, self.kept.model, self.kept.effort) = (p.engine, p.model, p.effort);
+                self.kept.together = false;
+            }
+        }
         self.keep();
         self.pop = None;
     }
 
     /// The rows of the list of models. A conversation stays with its program.
     fn models(&self) -> Vec<Line> {
-        models::lines(self.has_agy.then_some(&self.kept.offered[..]), &self.offer, (self.page == Page::Task).then_some(self.engine))
+        let only = (self.page == Page::Task).then_some(self.engine);
+        let mut all = models::lines(self.has_agy.then_some(&self.kept.offered[..]), &self.offer, only);
+        // Claude leads: not in a conversation with Gemini, and a member has no team.
+        if only != Some(Engine::Agy) && !matches!(self.page, Page::Member(_)) {
+            all.insert(0, models::team(self.kept.team.lead(), self.kept.team.members.len()));
+        }
+        all
     }
 
     /// Looks what Antigravity offers, now and then.
@@ -340,6 +396,7 @@ impl AgentPanel {
     fn wipe(&mut self) {
         self.session = None;
         self.rows.clear();
+        self.works.clear();
         self.steps.clear();
         self.turned.clear();
         self.unfolded.clear();
@@ -391,6 +448,9 @@ impl AgentPanel {
     }
 
     fn go(&mut self, page: Page) {
+        if matches!(self.page, Page::Write | Page::Task) {
+            self.before = self.page;
+        }
         self.page = page;
         self.scroll = 0.0;
         self.follow = page == Page::Task;
@@ -405,7 +465,8 @@ impl AgentPanel {
         if what == Pop::Model {
             // The one in use is in sight, with its efforts.
             let (lines, now) = (self.models(), self.picked());
-            self.side = lines.iter().position(|l| matches!(l, Line::Model { levels, .. } if levels.iter().any(|l| (l.pick.engine, &l.pick.model) == (now.engine, &now.model))));
+            let together = self.kept.together && !matches!(self.page, Page::Member(_));
+            self.side = if together { Some(0) } else { None }.or_else(|| lines.iter().position(|l| matches!(l, Line::Model { levels, .. } if levels.iter().any(|l| (l.pick.engine, &l.pick.model) == (now.engine, &now.model)))));
             let above: f32 = lines[..self.side.unwrap_or(0)].iter().map(line_h).sum();
             self.pop_scroll = (above - 2.0 * MODEL_H).max(0.0);
         }
@@ -447,11 +508,23 @@ impl AgentPanel {
         let prompt = messages.iter().map(Message::prompt).collect::<Vec<_>>().join("\n\n");
         // The one before ends first: two in one conversation would mix.
         self.run = None;
+        self.desk = None;
         self.begin(messages);
         let files = self.bag.as_ref().map(|b| b.path().to_path_buf()).filter(|d| d.is_dir());
         let Pick { engine, model, effort } = self.picked();
         self.engine = engine;
-        let task = Task { engine, prompt, folder, files, model, effort, plan: self.mode() == 1, resume: self.session.clone() };
+        let plan = self.mode() == 1;
+        let mut way = None;
+        if self.kept.together {
+            match Desk::open(&files_root(), self.kept.team.clone(), folder.clone(), files.clone(), plan, self.runs, tx.clone()) {
+                Ok(desk) => {
+                    way = Some(desk.config().to_path_buf());
+                    self.desk = Some(desk);
+                }
+                Err(why) => return self.finish(&why, Some(true)),
+            }
+        }
+        let task = Task { engine, prompt, folder, files, model, effort, leave: if plan { Leave::Plan } else { Leave::Edit }, resume: self.session.clone(), desk: way, member: false };
         self.run = Some(run::start(self.runs, task, tx.clone()));
     }
 
@@ -477,6 +550,11 @@ impl AgentPanel {
     fn finish(&mut self, text: &str, note: Option<bool>) {
         for s in self.steps.iter_mut().filter(|s| s.state == State::Running) {
             s.state = State::Failed;
+        }
+        // Nobody waits for the team any more.
+        self.desk = None;
+        for w in self.works.iter_mut().filter(|w| w.state == State::Running) {
+            (w.state, w.doing) = (State::Failed, "Dihentikan".into());
         }
         self.busy = false;
         self.moving = true;
@@ -543,9 +621,13 @@ impl AgentPanel {
                 // The next frame shows the rest, and the closed island says no more.
                 first || !animations_on()
             }
-            Update::Step(_) => {
+            Update::Step(s) => {
                 self.busy = true;
                 self.open = false;
+                // The team tells of its tasks itself.
+                if s.verb == team::TOOL {
+                    return true;
+                }
                 let n = self.steps.len();
                 // Those that follow each other are told together.
                 match self.rows.last_mut() {
@@ -562,6 +644,7 @@ impl AgentPanel {
         let ours = |run: &u64| self.run.as_ref().is_some_and(|r| r.id == *run);
         match news {
             News::Said { run, update } if ours(run) => self.told(update),
+            News::Crew { run, call, what } if ours(run) => self.crew(*call, what),
             News::Ended { run, why } if ours(run) => {
                 self.run = None;
                 let was = self.busy;
@@ -586,6 +669,7 @@ impl AgentPanel {
         // The rows move when there are more or fewer: the same one stays open.
         let name = |all: &[Line], i: Option<usize>| match i.and_then(|i| all.get(i)) {
             Some(Line::Model { name, .. }) => Some(name.clone()),
+            Some(Line::Team { .. }) => Some(String::new()),
             _ => None,
         };
         let was = name(&self.models(), self.side);
@@ -716,13 +800,21 @@ impl AgentPanel {
         let low = RectF { x: b.x + 8.0, y: b.y + b.h - TOOL - 8.0, w: TOOL, h: TOOL };
         quiet(p, low, GLYPH_ADD, AgentAction::Open(Pop::Menu), hits);
         let st = TextStyle { size: 13.0, weight: 500, color: faint(theme.text, 0xE0), ..TextStyle::default() };
-        let (name, effort) = models::named(&self.picked(), &self.kept.offered);
-        let (w, e) = ((p.text_width(&name, &st).ceil() + 1.0).min(170.0), if effort.is_empty() { 0.0 } else { p.text_width(&effort, &st).ceil() + 7.0 });
-        let model = RectF { x: low.x + TOOL + 2.0, w: w + e + 34.0, ..low };
+        let (name, effort) = if self.kept.together { ("Orchestrator".into(), String::new()) } else { models::named(&self.picked(), &self.kept.offered) };
+        let faces = if self.kept.together { self.faces() } else { Vec::new() };
+        // Room for the sign of a team before the words, and its faces after them.
+        let (sign, crowd) = if faces.is_empty() { (0.0, 0.0) } else { (23.0, faces.len() as f32 * 13.0 + 12.0) };
+        let (w, e) = ((p.text_width(&name, &st).ceil() + 1.0).min(170.0), if effort.is_empty() { crowd } else { p.text_width(&effort, &st).ceil() + 7.0 });
+        let model = RectF { x: low.x + TOOL + 2.0, w: sign + w + e + 34.0, ..low };
         p.light_as(model, TOOL / 2.0);
-        p.text(&name, RectF { x: model.x + 10.0, w, ..model }, &st);
+        if !faces.is_empty() {
+            p.icon(GLYPH_TEAM, RectF { x: model.x + 10.0, w: 16.0, ..model }, 14.0, CLAY);
+            let ground = raised(&theme);
+            draw_faces(p, model.x + sign + w + 18.0, model.y + 7.0, 18.0, &faces, ground);
+        }
+        p.text(&name, RectF { x: model.x + 10.0 + sign, w, ..model }, &st);
         p.text(&effort, RectF { x: model.x + 16.0 + w, w: e, ..model }, &TextStyle { weight: 400, color: theme.subtext, ..st });
-        p.icon(GLYPH_DOWN, RectF { x: model.x + w + e + 14.0, w: 12.0, ..model }, 8.0, theme.subtext);
+        p.icon(GLYPH_DOWN, RectF { x: model.x + sign + w + e + 14.0, w: 12.0, ..model }, 8.0, theme.subtext);
         hits.push(hit(model, AgentAction::Open(Pop::Model)));
         if self.mode() == 1 {
             // Not the usual way, so it is said; a click ends it.
@@ -751,7 +843,7 @@ impl AgentPanel {
         let all = LINE + if logo { LOGO + 9.0 } else { 0.0 };
         let mut y = r.y + ((r.h - all) / 2.0).floor();
         if logo {
-            self.brands.draw(p, self.kept.engine.brand(), RectF { x: r.x + ((r.w - LOGO) / 2.0).round(), y, w: LOGO, h: LOGO });
+            self.brands.draw(p, self.picked().engine.brand(), RectF { x: r.x + ((r.w - LOGO) / 2.0).round(), y, w: LOGO, h: LOGO });
             y += LOGO + 9.0;
         }
         let st = TextStyle { size: 20.0, weight: 600, color: theme.text, ..TextStyle::default() };
@@ -801,7 +893,7 @@ impl AgentPanel {
         // A conversation stays in its folder; there the model is worth a row.
         let second = match self.page {
             Page::Write => (GLYPH_FOLDER, "Folder kerja", folder, AgentAction::Open(Pop::Folder)),
-            Page::Task => (GLYPH_MODEL, "Model", models::named(&self.picked(), &self.kept.offered).0, AgentAction::Open(Pop::Model)),
+            _ => (GLYPH_MODEL, "Model", if self.kept.together { "Orchestrator".into() } else { models::named(&self.picked(), &self.kept.offered).0 }, AgentAction::Open(Pop::Model)),
         };
         [
             (GLYPH_PHOTO, "Foto atau file", "Ctrl+V".into(), AgentAction::Attach),
@@ -809,6 +901,11 @@ impl AgentPanel {
             (GLYPH_PEN, "Mode", MODES[self.mode()].1.into(), AgentAction::Mode),
             (GLYPH_CODE, "Buka di VS Code", String::new(), AgentAction::Editor),
         ]
+    }
+
+    /// The team, as it is shown in little room.
+    fn faces(&self) -> Vec<(String, Rgba)> {
+        self.kept.team.members.iter().enumerate().map(|(i, m)| (m.letter(), COLORS[i % COLORS.len()])).collect()
     }
 
     /// What is open above the box; it covers what it lies over.
@@ -876,11 +973,14 @@ impl AgentPanel {
         let at = RectF { x: r.x, y: bottom - h, w: MODELS_W, h };
         let list = RectF { x: at.x + 5.0, y: at.y + 5.0, w: at.w - 10.0, h: h - 10.0 };
         self.pop_scroll = self.pop_scroll.clamp(0.0, (all - list.h).max(0.0));
+        let (faces, leads) = (self.faces(), matches!(self.side.and_then(|i| lines.get(i)), Some(Line::Team { .. })));
+        let together = self.kept.together && !matches!(self.page, Page::Member(_));
         let levels: &[Level] = match self.side.and_then(|i| lines.get(i)) {
+            Some(Line::Team { levels, .. }) => levels,
             Some(Line::Model { levels, .. }) if levels.len() > 1 => levels,
             _ => &[],
         };
-        let side_h = levels.len() as f32 * MODEL_H + 10.0;
+        let side_h = levels.len() as f32 * MODEL_H + 10.0 + if leads { 42.0 } else { 0.0 };
         let side = if levels.is_empty() { RectF::default() } else { RectF { x: at.x + at.w + 6.0, y: bottom - side_h, w: LEVELS_W.min(r.w - at.w - 6.0), h: side_h } };
         (self.pop_at, self.side_at) = (at, side);
         let theme = p.theme.clone();
@@ -899,8 +999,22 @@ impl AgentPanel {
                 match line {
                     Line::Title(t) => p.text(t, RectF { x: row.x + 9.0, y: row.y + 3.0, w: row.w - 18.0, ..row }, &TextStyle { size: 11.5, weight: 600, color: theme.subtext, ..name }),
                     Line::Note(t) => p.text(t, RectF { x: row.x + 9.0, w: row.w - 18.0, ..row }, &TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..name }),
+                    Line::Team { about, .. } => {
+                        if self.side == Some(i) {
+                            p.round_rect(row, 9.0, faint(theme.text, 0x1C));
+                        } else {
+                            p.light_as(row, 9.0);
+                        }
+                        p.icon(GLYPH_TEAM, RectF { x: row.x + 9.0, w: 16.0, ..row }, 14.0, CLAY);
+                        let w = p.text_width("Orchestrator", &name).ceil() + 1.0;
+                        p.text("Orchestrator", RectF { x: row.x + 33.0, w, ..row }, &name);
+                        p.text(about, RectF { x: row.x + 41.0 + w, w: row.w - w - 68.0, ..row }, &TextStyle { size: 13.0, weight: 400, color: theme.subtext, ..name });
+                        let (glyph, size, c) = if together { (GLYPH_CHECK, 12.0, CLAY) } else { (GLYPH_RIGHT, 8.0, theme.subtext) };
+                        p.icon(glyph, RectF { x: row.x + row.w - 25.0, w: 18.0, ..row }, size, c);
+                        found.extend(seen(RectF { y: row.y - shift, ..row }, list).map(|s| hit(s, AgentAction::Take(i))));
+                    }
                     Line::Model { name: words, levels } => {
-                        let on = levels.iter().find(|l| l.pick == now);
+                        let on = levels.iter().find(|l| l.pick == now && !together);
                         if self.side == Some(i) && levels.len() > 1 {
                             p.round_rect(row, 9.0, faint(theme.text, 0x1C));
                         } else {
@@ -932,11 +1046,20 @@ impl AgentPanel {
                 p.light_as(row, 9.0);
                 let w = p.text_width(&l.name, &name).ceil() + 1.0;
                 p.text(&l.name, RectF { x: row.x + 9.0, w, ..row }, &name);
-                p.text(l.about, RectF { x: row.x + 17.0 + w, w: row.w - w - 44.0, ..row }, &TextStyle { size: 13.0, weight: 400, color: theme.subtext, ..name });
-                if l.pick == now {
+                p.text(l.about, RectF { x: row.x + 17.0 + w, w: row.w - w - if l.pick == now { 42.0 } else { 24.0 }, ..row }, &TextStyle { size: 13.0, weight: 400, color: theme.subtext, ..name });
+                if l.pick == now && leads == together {
                     p.icon(GLYPH_CHECK, RectF { x: row.x + row.w - 25.0, w: 18.0, ..row }, 12.0, CLAY);
                 }
                 found.push(hit(RectF { y: row.y - shift, ..row }, AgentAction::Level(i)));
+            }
+            if leads {
+                let row = RectF { x: side.x + 5.0, y: side.y + side.h - 37.0 + shift, w: side.w - 10.0, h: 32.0 };
+                p.round_rect(RectF { x: row.x + 9.0, y: row.y - 5.0, w: row.w - 18.0, h: 1.0 }, 0.0, faint(theme.text, 0x24));
+                p.light_as(row, 9.0);
+                let w = draw_faces(p, row.x + 9.0, row.y + 7.0, 18.0, &faces, raised(&theme));
+                p.text("Atur sub-agent", RectF { x: row.x + 15.0 + w, w: row.w - w - 34.0, ..row }, &TextStyle { weight: 600, ..name });
+                p.icon(GLYPH_RIGHT, RectF { x: row.x + row.w - 25.0, w: 18.0, ..row }, 8.0, theme.subtext);
+                found.push(hit(RectF { y: row.y - shift, ..row }, AgentAction::Team));
             }
         });
         hits.append(&mut found);
@@ -947,7 +1070,7 @@ impl AgentPanel {
         match &self.rows[i].item {
             Item::Said(s) if self.reveal == Some(i) => s.chars().take(self.shown_chars as usize).collect::<String>().trim_end().into(),
             Item::Said(s) | Item::Note(s, _) => s.trim_end().into(),
-            Item::You(_) | Item::Steps(_) => String::new(),
+            Item::You(_) | Item::Steps(_) | Item::Crew(_) => String::new(),
         }
     }
 
@@ -955,6 +1078,9 @@ impl AgentPanel {
     fn needs(&mut self, p: &Painter, i: usize, w: f32) -> f32 {
         if matches!(self.rows[i].item, Item::Steps(_)) {
             return self.steps_h(i);
+        }
+        if let Item::Crew(all) = &self.rows[i].item {
+            return self.crew_h(all.len());
         }
         let chars = if self.reveal == Some(i) { self.shown_chars as usize } else { usize::MAX };
         if let Some((_, _, h)) = self.rows[i].needs.filter(|n| n.0 == chars && n.1 == w) {
@@ -989,7 +1115,8 @@ impl AgentPanel {
         }
         // Not beside a step that runs or words that come: those tell it as well.
         let steps = matches!(self.rows.last(), Some(Row { item: Item::Steps(_), .. })) && self.steps.last().is_some_and(|s| s.state == State::Running);
-        let dots = if self.busy && !self.open && !steps { DOTS_H } else { 0.0 };
+        let crew = self.works.iter().any(|w| w.state == State::Running);
+        let dots = if self.busy && !self.open && !steps && !crew { DOTS_H } else { 0.0 };
         self.tail = eased(self.tail, dots, self.dt);
         // Out of the panel while it is drawn; back at the end.
         let queue = std::mem::take(&mut self.waiting);
@@ -1013,6 +1140,7 @@ impl AgentPanel {
                 match &self.rows[i].item {
                     Item::You(m) => Bubble::new(p, m, view.w).draw(p, row, false),
                     Item::Steps(_) => self.draw_steps(p, row, view, i, hits),
+                    Item::Crew(all) => self.draw_crew(p, row, all),
                     item => {
                         let c = match item {
                             Item::Note(_, true) => ORANGE,
@@ -1127,7 +1255,7 @@ impl AgentPanel {
             Some(Pop::Model) => {
                 match self.models().get(i) {
                     Some(Line::Model { levels, .. }) if levels.len() == 1 => return self.pick(levels[0].pick.clone()),
-                    Some(Line::Model { .. }) => self.side = Some(i),
+                    Some(Line::Model { .. } | Line::Team { .. }) => self.side = Some(i),
                     _ => {}
                 }
                 return;
@@ -1146,7 +1274,7 @@ impl AgentPanel {
 }
 
 fn line_h(l: &Line) -> f32 {
-    if matches!(l, Line::Model { .. }) { MODEL_H } else { TITLE_H }
+    if matches!(l, Line::Model { .. } | Line::Team { .. }) { MODEL_H } else { TITLE_H }
 }
 
 /// A card that lies over the rest, with a soft shadow made of a few faint boxes
@@ -1205,6 +1333,7 @@ impl Panel for AgentPanel {
     /// The agent goes on working: it is stopped by hand, or with the app.
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.text.keys.release();
+        self.keep_member();
         self.pop = None;
     }
 
@@ -1222,6 +1351,8 @@ impl Panel for AgentPanel {
         match self.page {
             Page::Write => self.draw_write(p, area, hits),
             Page::Task => self.draw_chat(p, area, hits),
+            Page::Team => self.draw_team(p, area, hits),
+            Page::Member(i) => self.draw_member(p, area, i, hits),
         }
         self.draw_pop(p, area, hits);
     }
@@ -1239,13 +1370,49 @@ impl Panel for AgentPanel {
                 self.open(*what);
             }
             AgentAction::Take(i) => self.take(*i, ctx),
-            AgentAction::Level(n) => {
-                let pick = self.side.and_then(|i| match self.models().into_iter().nth(i) {
-                    Some(Line::Model { levels, .. }) => levels.into_iter().nth(*n).map(|l| l.pick),
-                    _ => None,
-                });
-                if let Some(pick) = pick {
-                    self.pick(pick);
+            AgentAction::Level(n) => match self.side.and_then(|i| self.models().into_iter().nth(i)) {
+                Some(Line::Model { levels, .. }) => {
+                    if let Some(l) = levels.into_iter().nth(*n) {
+                        self.pick(l.pick);
+                    }
+                }
+                Some(Line::Team { levels, .. }) => {
+                    if let Some(l) = levels.into_iter().nth(*n) {
+                        self.kept.team.lead = l.pick.model;
+                        self.kept.together = true;
+                        self.keep();
+                        self.pop = None;
+                    }
+                }
+                _ => {}
+            },
+            AgentAction::Team => self.go_team(),
+            AgentAction::Lead(who) => {
+                self.kept.team.lead = (*who).into();
+                self.keep();
+            }
+            AgentAction::Member(i) => self.go_member(*i),
+            AgentAction::AddMember => self.add_member(),
+            AgentAction::DropMember => self.drop_member(),
+            AgentAction::May(edit) => {
+                if let Page::Member(i) = self.page
+                    && let Some(m) = self.kept.team.members.get_mut(i)
+                {
+                    m.edit = *edit;
+                    self.keep();
+                }
+            }
+            AgentAction::UseTeam => {
+                self.kept.together = true;
+                self.keep();
+                self.go(self.before);
+            }
+            AgentAction::Back => {
+                if matches!(self.page, Page::Member(_)) {
+                    self.keep_member();
+                    self.go(Page::Team);
+                } else {
+                    self.go(self.before);
                 }
             }
             AgentAction::Attach => {
@@ -1285,6 +1452,7 @@ impl Panel for AgentPanel {
             }
             AgentAction::New => {
                 self.run = None;
+                self.desk = None;
                 self.files.clear();
                 self.bag = None;
                 self.wipe();
@@ -1336,6 +1504,25 @@ impl Panel for AgentPanel {
     }
 
     fn on_char(&mut self, c: char, ctx: &mut Ctx) -> bool {
+        if self.name.active() {
+            match c {
+                '\u{1b}' | '\r' => self.name.release(),
+                '\t' => {
+                    self.name.let_go();
+                    self.job.keys.focus(ctx.hwnd);
+                }
+                CTRL_V => drop(watch::read_text(ctx.hwnd).map(|t| self.name.paste(&t))),
+                c => self.name.type_char(c),
+            }
+            return true;
+        }
+        if self.job.keys.active() {
+            match c {
+                '\u{1b}' | '\t' => self.job.keys.release(),
+                c => self.job.on_char(c, ctx.hwnd),
+            }
+            return true;
+        }
         if !self.text.keys.active() {
             return false;
         }
@@ -1363,6 +1550,9 @@ impl Panel for AgentPanel {
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY, _ctx: &mut Ctx) -> bool {
+        if self.job.keys.active() {
+            return self.job.on_key(key);
+        }
         let took = self.text.keys.active() && self.text.on_key(key);
         self.moving |= took;
         took
@@ -1378,11 +1568,26 @@ impl Panel for AgentPanel {
             self.pop = None;
             return true;
         }
+        if let Page::Member(_) = self.page {
+            let (name, job) = (self.name_at.contains(x, y), self.job_at.contains(x, y));
+            if name && !self.name.active() {
+                self.job.keys.let_go();
+                self.name.focus(ctx.hwnd);
+            } else if job {
+                self.name.let_go();
+                let a = self.job_at.inset(8.0);
+                self.job.press(x.clamp(a.x + 5.0, a.x + a.w - 5.0), y.clamp(a.y, a.y + a.h - 0.5));
+                self.job.keys.focus(ctx.hwnd);
+                self.selecting = true;
+            }
+            return name || job;
+        }
         // Anywhere in the box but on its buttons counts as on the words.
         let (b, w) = (self.boxed, self.typed);
         let room = match self.page {
             Page::Write => RectF { y: b.y + self.tray + 4.0, h: b.h - self.tray - TOOL - 12.0, ..b },
-            Page::Task => RectF { x: b.x + BEFORE - 4.0, y: b.y + self.tray + 4.0, w: b.w - BEFORE - AFTER + 8.0, h: b.h - self.tray - 4.0 },
+            _ if self.page != Page::Task => return false,
+            _ => RectF { x: b.x + BEFORE - 4.0, y: b.y + self.tray + 4.0, w: b.w - BEFORE - AFTER + 8.0, h: b.h - self.tray - 4.0 },
         };
         if !room.contains(x, y) {
             return false;
@@ -1395,18 +1600,19 @@ impl Panel for AgentPanel {
 
     fn on_press_move(&mut self, x: f32, y: f32) {
         if self.selecting {
-            self.text.drag(x, y);
+            let words = if matches!(self.page, Page::Member(_)) { &mut self.job } else { &mut self.text };
+            words.drag(x, y);
         }
     }
 
     /// Not while it works and nothing is being written: then the island may
     /// close, and shows the steps there.
     fn holds_open(&self) -> bool {
-        self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
+        self.name.has_keyboard() || self.job.keys.has_keyboard() || self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
     }
 
     fn smooth_wheel(&self) -> bool {
-        self.page == Page::Task && self.pop.is_none()
+        matches!(self.page, Page::Task | Page::Team) && self.pop.is_none()
     }
 
     fn set_scroll(&mut self, v: f32) {
@@ -1439,13 +1645,22 @@ impl Panel for AgentPanel {
             Some(Item::Steps(all)) => all.last().and_then(|i| self.steps.get(*i)),
             _ => None,
         };
-        let brand = self.engine.brand();
+        let plain = LiveDetail { brand: Some(self.engine.brand()), team: Vec::new(), count: String::new(), what: String::new(), added: 0, removed: 0 };
+        // The team, while it works: the newest that is still at it.
+        if let Some(Item::Crew(all)) = self.rows.last().map(|r| &r.item)
+            && let Some(w) = all.iter().rev().map(|i| &self.works[*i]).find(|w| w.state == State::Running)
+        {
+            let team = all.iter().map(|i| &self.works[*i]).map(|w| (w.letter.clone(), COLORS[w.member % COLORS.len()])).collect();
+            let done = all.iter().filter(|i| self.works[**i].state != State::Running).count();
+            let detail = LiveDetail { brand: None, team, count: format!("{done} dari {}", all.len()), what: w.doing.clone(), ..plain };
+            return Some(Live { art: None, glyph: '\u{E99A}', color: CLAY, playing: true, title: w.name.clone(), artist: String::new(), detail: Some(detail), lyric: None, next_lyric_ms: None });
+        }
         let (title, detail) = match step {
             Some(s) => {
                 let name = if s.kind == Kind::Edit || s.kind == Kind::Read { s.what.rsplit('/').next().unwrap_or(&s.what) } else { &s.what };
-                (s.verb.clone(), LiveDetail { brand, what: name.into(), added: s.diff.added, removed: s.diff.removed })
+                (s.verb.clone(), LiveDetail { what: name.into(), added: s.diff.added, removed: s.diff.removed, ..plain })
             }
-            None => (self.vibe().to_string(), LiveDetail { brand, what: String::new(), added: 0, removed: 0 }),
+            None => (self.vibe().to_string(), plain),
         };
         Some(Live { art: None, glyph: '\u{E99A}', color: CLAY, playing: true, title, artist: String::new(), detail: Some(detail), lyric: None, next_lyric_ms: None })
     }
@@ -1454,7 +1669,6 @@ impl Panel for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::brand::Brand;
     use crate::ui::painter::shot;
 
     const AREA: RectF = RectF { x: 0.0, y: 0.0, w: 528.0, h: 198.0 };
@@ -1523,7 +1737,8 @@ mod tests {
     fn the_closed_island_shows_the_step_until_the_answer() {
         assert_eq!(after(0).live().unwrap().title, after(0).vibe());
         let last = (1..TALK.lines().count()).rev().find_map(|n| after(n).live()).unwrap();
-        assert_eq!((last.title.as_str(), last.detail), ("Tulis", Some(LiveDetail { brand: Brand::Claude, what: "new.txt".into(), added: 2, removed: 0 })));
+        let d = last.detail.unwrap();
+        assert_eq!((last.title.as_str(), d.brand, d.what.as_str(), d.added, d.removed), ("Tulis", Some(Brand::Claude), "new.txt", 2, 0));
         let mut done = after(usize::MAX);
         assert!(done.live().is_none());
         assert_eq!(done.take_popups().len(), 1);
@@ -1588,6 +1803,65 @@ mod tests {
         a.engine = Engine::Agy;
         a.go(Page::Task);
         assert!(!a.models().iter().any(|l| matches!(l, Line::Title(t) if t.starts_with("Claude"))));
+        // Nor is there a team for Gemini to lead.
+        assert!(!a.models().iter().any(|l| matches!(l, Line::Team { .. })));
+    }
+
+    fn working() -> AgentPanel {
+        let mut a = after(0);
+        a.kept.together = true;
+        for i in 0..3 {
+            a.crew(i as u64, &Crew::Began { member: i });
+        }
+        let read = |what: &str| Crew::Said(Update::Step(Step { what: what.into(), ..after(4).steps.remove(0) }));
+        a.crew(0, &Crew::Ended { ok: true });
+        a.crew(1, &read("src/export.ts"));
+        a
+    }
+
+    #[test]
+    fn the_team_tells_how_each_member_gets_on() {
+        let mut a = working();
+        assert_eq!(items(&a)[1..], [Item::Crew(vec![0, 1, 2])]);
+        assert_eq!(a.works.iter().map(|w| (w.doing.as_str(), w.state)).collect::<Vec<_>>(), [("Beres", State::Done), ("Baca src/export.ts", State::Running), ("Mulai kerja", State::Running)]);
+        let live = a.live().unwrap();
+        assert_eq!((live.title.as_str(), live.detail.unwrap().count.as_str()), ("Review", "1 dari 3"));
+        // The lead's own word for it is not shown a second time.
+        a.told(&Update::Step(Step { verb: team::TOOL.into(), ..after(4).steps.remove(0) }));
+        assert_eq!(a.steps.len(), 0);
+        hits(&mut a);
+        a.finish("Dihentikan.", Some(false));
+        assert!(a.works.iter().all(|w| w.state != State::Running));
+    }
+
+    #[test]
+    fn a_team_is_put_together_and_led_by_claude() {
+        let mut a = after(0);
+        a.go(Page::Write);
+        a.go_team();
+        let shown = hits(&mut a);
+        assert!([AgentAction::Lead("opus"), AgentAction::Lead("sonnet"), AgentAction::Member(2), AgentAction::UseTeam].iter().all(|x| shown.contains(x)), "{shown:?}");
+        a.add_member();
+        assert_eq!(a.page, Page::Member(3));
+        // No two share a name: the lead calls them by it.
+        a.name = Field::typed("riset");
+        a.job.set("Cari contoh");
+        assert!(hits(&mut a).contains(&AgentAction::DropMember));
+        a.keep_member();
+        assert_eq!((a.kept.team.members[3].name.as_str(), a.kept.team.members[3].job.as_str()), ("riset 2", "Cari contoh"));
+        // Its model is its own, and the user's stays.
+        a.pick(Pick { engine: Engine::Agy, model: "gemini-4-hydrogen-low".into(), effort: String::new() });
+        assert_eq!((a.kept.team.members[3].engine, a.kept.engine, a.kept.model.as_str()), (Engine::Agy, Engine::Claude, "opus"));
+        assert!(!a.models().iter().any(|l| matches!(l, Line::Team { .. })));
+        a.drop_member();
+        assert_eq!((a.kept.team.members.len(), a.page, a.before), (3, Page::Team, Page::Write));
+        a.go(Page::Write);
+        a.kept.together = true;
+        a.kept.team.lead = "gemini-4-neon".into();
+        assert_eq!((a.picked().engine, a.picked().model.as_str()), (Engine::Claude, "opus"));
+        a.open(Pop::Model);
+        assert_eq!(a.side, Some(0));
+        assert!(hits(&mut a).contains(&AgentAction::Team));
     }
 
     #[test]
@@ -1831,6 +2105,17 @@ mod tests {
         claude.offered(&Ok(offered()), Some("99%"));
         claude.kept.effort = "high".into();
         claude.open(Pop::Model);
+        let mut lead = page("");
+        lead.has_agy = true;
+        lead.offered(&Ok(offered()), Some("99%"));
+        lead.kept.together = true;
+        lead.open(Pop::Model);
+        let mut team = page("");
+        (team.kept.team.members[0].engine, team.kept.team.members[0].model) = (Engine::Agy, "gemini-4-hydrogen-low".into());
+        team.kept.offered = offered();
+        team.go_team();
+        let mut member = page("");
+        member.go_member(2);
         let mut folder = page("");
         folder.kept.folders = ["Projects", "pixel-perch", "content-creation-mengajar"].map(|f| PathBuf::from(r"D:\Projects").join(f)).into();
         folder.open(Pop::Folder);
@@ -1852,7 +2137,7 @@ mod tests {
         let mut code = after(0);
         code.told(&Update::Done { text: "Jalanin ini:\n```\ncargo build --release\n```\nLalu buka lagi pilnya.".into(), failed: false });
         code.text.set("Mantap. Sekarang coba jalanin semua tesnya, lalu kasih tahu gw mana yang masih gagal dan kenapa.");
-        for (name, mut a) in [("a-empty", page("")), ("b-filed", filed), ("c-menu", menu), ("d-work", work), ("e-done", done), ("f-focus", focus), ("g-model", model), ("ga-claude", claude), ("h-folder", folder), ("i-tall", tall), ("j-words", words), ("k-queue", queue), ("l-open", open), ("m-code", code)] {
+        for (name, mut a) in [("a-empty", page("")), ("b-filed", filed), ("c-menu", menu), ("d-work", work), ("e-done", done), ("f-focus", focus), ("g-model", model), ("ga-claude", claude), ("ta-lead", lead), ("tb-team", team), ("tc-member", member), ("td-working", working()), ("h-folder", folder), ("i-tall", tall), ("j-words", words), ("k-queue", queue), ("l-open", open), ("m-code", code)] {
             shot::tab_as(&format!("agent-{name}"), PanelId::Ai, |p, area, hits| {
                 let sent = a.rows.iter_mut().filter_map(|r| if let Item::You(m) = &mut r.item { Some(&mut m.files) } else { None });
                 for c in sent.chain([&mut a.files]).flatten().filter(|c| c.name == "layar.png") {

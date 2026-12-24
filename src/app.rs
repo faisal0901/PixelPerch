@@ -1342,8 +1342,8 @@ impl App {
         let live = crate::panels::live_of(&self.panels);
         let show = matches!(self.size, SizeClass::Collapsed | SizeClass::Music) && allows_island_action(self.paused, self.presence);
         // An agent's logo turns where a cover would be, in place of the bars.
-        let brand = live.as_ref().filter(|_| show).and_then(|l| l.detail.as_ref()).map(|d| d.brand);
-        let at_work = brand.is_some();
+        let brand = live.as_ref().filter(|_| show).and_then(|l| l.detail.as_ref()).and_then(|d| d.brand);
+        let at_work = show && live.as_ref().is_some_and(|l| l.detail.is_some());
         self.update_spinner(brand);
         let place = match (show && !at_work, live) {
             (true, Some(l)) => {

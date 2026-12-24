@@ -46,6 +46,9 @@ const MOST_YOU: usize = 600;
 pub const STEP_H: f32 = 22.0;
 pub const CODE_H: f32 = 18.0;
 
+pub const GLYPH_TEAM: char = '\u{E902}';
+/// The members of a team, one after the other.
+pub const COLORS: [Rgba; 5] = [Rgba(0x7C, 0xC0, 0xFF, 0xFF), Rgba(0x7F, 0xE0, 0xA0, 0xFF), Rgba(0xCD, 0xB0, 0xFF, 0xFF), Rgba(0xFF, 0xCF, 0x70, 0xFF), Rgba(0xFF, 0x9F, 0xB4, 0xFF)];
 const GLYPH_AWAY: char = '\u{E711}';
 
 pub fn faint(c: Rgba, a: u8) -> Rgba {
@@ -286,6 +289,23 @@ fn tailed(p: &mut Painter, r: RectF, c: Rgba) {
     p.fill_polygon(&pts, c);
 }
 
+/// A member's face: the first letter of the name on its colour.
+pub fn draw_face(p: &mut Painter, x: f32, y: f32, side: f32, letter: &str, c: Rgba) {
+    p.circle(x + side / 2.0, y + side / 2.0, side / 2.0, c);
+    p.text(letter, RectF { x, y, w: side, h: side }, &TextStyle { size: (side * 0.52).round(), weight: 700, color: INK, align: Align::Center, ..NAME });
+}
+
+/// Faces that overlap a little, on `back`; how wide that came out.
+pub fn draw_faces(p: &mut Painter, x: f32, y: f32, side: f32, faces: &[(String, Rgba)], back: Rgba) -> f32 {
+    let step = side - 5.0;
+    for (i, (letter, c)) in faces.iter().enumerate() {
+        let x = x + i as f32 * step;
+        p.circle(x + side / 2.0, y + side / 2.0, side / 2.0 + 2.0, back);
+        draw_face(p, x, y, side, letter, *c);
+    }
+    if faces.is_empty() { 0.0 } else { faces.len() as f32 * step + 5.0 }
+}
+
 fn look(k: Kind) -> (char, Rgba) {
     match k {
         Kind::Read => ('\u{E8A5}', BLUE),
@@ -386,6 +406,16 @@ pub fn draw_code(p: &mut Painter, r: RectF, lines: &[stream::Line]) {
 /// is a layer of its own, which Windows turns.
 pub fn draw_live(p: &mut Painter, r: RectF, l: &Live, theme: &Theme) {
     let Some(d) = &l.detail else { return };
+    let mut r = r;
+    if !d.team.is_empty() {
+        // Their faces stand where the logo would be.
+        let w = draw_faces(p, r.x - 28.0, r.y + (r.h - 20.0) / 2.0, 20.0, &d.team, Rgba(theme.tint.0, theme.tint.1, theme.tint.2, 0xFF)) - 20.0;
+        r = RectF { x: r.x + w, w: r.w - w, ..r };
+        let st = TextStyle { size: 12.5, color: theme.subtext, align: Align::Right, ..TextStyle::default() };
+        let w = p.text_width(&d.count, &st).ceil() + 1.0;
+        p.text(&d.count, r, &st);
+        r.w -= w + 8.0;
+    }
     let st = TextStyle { size: 13.0, weight: 600, color: theme.text, ..TextStyle::default() };
     let w = (p.text_width(&l.title, &st).ceil() + 1.0).min(r.w);
     p.text(&l.title, RectF { w, ..r }, &st);
@@ -399,7 +429,7 @@ pub fn draw_live(p: &mut Painter, r: RectF, l: &Live, theme: &Theme) {
         }
     }
     let x = r.x + w + 8.0;
-    p.text(&d.what, RectF { x, w: (end - x).max(0.0), ..r }, &TextStyle { size: 12.5, weight: 400, mono: true, color: theme.subtext, ..st });
+    p.text(&d.what, RectF { x, w: (end - x).max(0.0), ..r }, &TextStyle { size: 12.5, weight: 400, mono: d.team.is_empty(), color: theme.subtext, ..st });
 }
 
 #[cfg(test)]
