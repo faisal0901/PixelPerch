@@ -1,5 +1,5 @@
-//! Graphics devices: D3D11 on the low-power (integrated) GPU, Direct2D,
-//! DirectWrite, and the Windows compositor with its D2D interop device.
+//! Graphics devices: D3D11 on the GPU that drives a screen (the one that saves
+//! the most power, if several do), Direct2D, DirectWrite, and the Windows compositor with its D2D interop device.
 
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionGraphicsDevice, Compositor};
@@ -29,11 +29,34 @@ pub fn works() -> bool {
     create_d3d().is_ok()
 }
 
+/// Which of the GPUs, thriftiest first, to draw with; `drives` says whether
+/// each has a screen. One without (a laptop whose screen was switched to its
+/// NVIDIA GPU) dozes off between two keys, and a letter typed then is seen
+/// half a second late (`live_time_until_it_is_seen`).
+fn pick(drives: &[bool]) -> usize {
+    drives.iter().position(|d| *d).unwrap_or(0)
+}
+
+fn adapter() -> Result<IDXGIAdapter1> {
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        // Integrated GPU first, so the NVIDIA GPU can stay asleep.
+        let nth = |i| factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+        let first = nth(0)?;
+        #[cfg(test)]
+        if std::env::var_os("NP_THRIFTY_GPU").is_some() {
+            return Ok(first);
+        }
+        let mut all = vec![first];
+        all.extend((1..8).map_while(|i| nth(i).ok()));
+        let drives: Vec<bool> = all.iter().map(|a| a.EnumOutputs(0).is_ok()).collect();
+        Ok(all.swap_remove(pick(&drives)))
+    }
+}
+
 fn create_d3d() -> Result<ID3D11Device> {
     unsafe {
-        // Integrated GPU first, so the NVIDIA GPU can stay asleep.
-        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
+        let adapter = adapter()?;
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
         let mut d3d = None;
@@ -102,6 +125,19 @@ impl RenderDevice {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn a_gpu_with_a_screen_goes_before_a_thriftier_one_without() {
+        assert_eq!(super::pick(&[true, true]), 0);
+        assert_eq!(super::pick(&[false, true, false]), 1);
+        assert_eq!(super::pick(&[false, false]), 0);
+    }
+
+    /// The name of the GPU in use.
+    pub fn gpu() -> String {
+        let name = unsafe { super::adapter().unwrap().GetDesc1().unwrap() }.Description;
+        String::from_utf16_lossy(&name).trim_end_matches('\0').into()
+    }
+
     /// What this process holds: private bytes (MB), and how much of that its
     /// heaps have in use and reserved from Windows (MB).
     pub fn memory() -> String {
