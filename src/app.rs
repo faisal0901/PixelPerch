@@ -3009,7 +3009,9 @@ mod tests {
 
     /// The closed island while an agent is at work, and its popup afterwards:
     /// what the screen shows of it goes to NP_SHOTS. Claude Code is asked for
-    /// real, unless its address is set to another.
+    /// real, unless its address is set to another. NP_ASK is what it is asked,
+    /// and NP_SECONDS how long it may take; who does it stands in data\agent.json
+    /// beside the test program.
     #[test]
     #[ignore = "opens an island, starts Claude Code and takes pictures of the screen"]
     fn live_closed_island_while_the_agent_works() {
@@ -3048,7 +3050,7 @@ mod tests {
         let (w, _) = island_size_dip(&app().cfg.current.island, SizeClass::Expanded);
         assert!(app().with_active(|p, ctx| p.on_press(w / 2.0, 193.0, ctx)));
         app().with_active(|p, ctx| {
-            for c in "hai\r".chars() {
+            for c in std::env::var("NP_ASK").unwrap_or("hai".into()).chars().chain(['\r']) {
                 p.on_char(c, ctx);
             }
         });
@@ -3065,19 +3067,23 @@ mod tests {
         app().collapse();
         let start = std::time::Instant::now();
         let mut seen = std::collections::BTreeSet::new();
-        while start.elapsed().as_secs() < 12 {
+        let most = std::env::var("NP_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+        while start.elapsed().as_secs() < most && !seen.contains("popup") {
             wait(120);
-            let live = crate::panels::agent_live(&app().panels).map(|l| l.title);
+            let live = crate::panels::agent_live(&app().panels).map(|l| format!("{} {}", l.title, l.detail.as_ref().map_or("", |d| &d.count)).trim().to_string());
             let popup = app().popups.current(App::now_ms()).filter(|k| matches!(k, PopupKind::Agent { .. })).map(|_| "popup".to_string());
             if let Some(what) = popup.or(live)
                 && seen.insert(what.clone())
             {
                 // The island springs to its new size first.
                 wait(800);
-                println!("{what}, at {:.0}% of the screen's scale", s * 100.0);
+                println!("{:4} s: {what}, at {:.0}% of the screen's scale", start.elapsed().as_secs(), s * 100.0);
                 take(&format!("{}-{}", seen.len(), what.trim_end_matches('…')));
             }
         }
+        app().expand();
+        wait(1500);
+        take("z-chat");
         assert!(seen.contains("popup"), "{seen:?}");
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
