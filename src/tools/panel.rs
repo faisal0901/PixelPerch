@@ -27,6 +27,8 @@ const GAP: f32 = 8.0;
 const PAD: f32 = 14.0;
 const RADIUS: f32 = 16.0;
 const SHOT_W: f32 = 244.0;
+/// How high the two are, at most, one below the other.
+const SHOT_H: f32 = 230.0;
 const HEAD: f32 = 20.0;
 const BUTTON_H: f32 = 32.0;
 const CHIP_H: f32 = 28.0;
@@ -347,6 +349,11 @@ impl Panel for ToolsPanel {
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
+        if crate::layout::stands(area) {
+            let h = (area.h * 0.44).min(SHOT_H);
+            self.draw_shots(p, RectF { h, ..area }, hits);
+            return self.draw_convert(p, RectF { y: area.y + h + GAP, h: (area.h - h - GAP).min(SHOT_H), ..area }, hits);
+        }
         self.draw_shots(p, RectF { w: SHOT_W, ..area }, hits);
         self.draw_convert(p, RectF { x: area.x + SHOT_W + GAP, w: area.w - SHOT_W - GAP, ..area }, hits);
     }

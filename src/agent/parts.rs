@@ -306,7 +306,7 @@ pub fn draw_faces(p: &mut Painter, x: f32, y: f32, side: f32, faces: &[(String, 
     if faces.is_empty() { 0.0 } else { faces.len() as f32 * step + 5.0 }
 }
 
-fn look(k: Kind) -> (char, Rgba) {
+pub fn look(k: Kind) -> (char, Rgba) {
     match k {
         Kind::Read => ('\u{E8A5}', BLUE),
         Kind::Search => ('\u{E721}', PURPLE),

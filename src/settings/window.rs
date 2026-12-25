@@ -612,6 +612,8 @@ impl Win {
                     None => self.write(t, k, &value),
                 }
             }
+            // At another edge the island begins in its middle.
+            Hit::Choice("island", "side", v) => self.write_all("island", &[("side", &toml_string(v)), ("along", "50.0")]),
             Hit::Choice(t, k, v) => self.write(t, k, &toml_string(v)),
             Hit::Panel(name, on) => {
                 let list = toggle_panel(&self.view.cfg.panels, name, on);

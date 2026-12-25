@@ -1,7 +1,7 @@
 //! Whether the island should be hidden, slim or normal, and hover dwell.
 //! Pure logic; the Win32 side lives in `app.rs`.
 
-use crate::config::{Dodge, Idle, IslandCfg, OpenOn};
+use crate::config::{IslandSide, Dodge, Idle, IslandCfg, OpenOn};
 use crate::layout::{RectI, SizeClass};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,8 +66,10 @@ pub fn opens_on_hover(open_on: OpenOn) -> bool {
 }
 
 /// An invisible island must never take a click meant for the window below.
-pub fn closed_click_through(open_on: OpenOn, has_popup: bool, idle_hidden: bool) -> bool {
-    idle_hidden || (!has_popup && opens_on_hover(open_on))
+/// The pill takes clicks: it can be taken and carried. The thin line only
+/// where a click is what opens it, as it lies over other windows' title bars.
+pub fn closed_click_through(open_on: OpenOn, slim: bool, idle_hidden: bool) -> bool {
+    idle_hidden || (slim && opens_on_hover(open_on))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,8 +127,23 @@ impl HoverDwell {
 /// The area that counts as "on the island" while it is open: its window
 /// plus the strip above it up to the monitor's top edge (where the slim line
 /// and the screen edge are), so resting there doesn't close it.
-pub fn hover_zone(window: RectI, monitor_top: i32) -> RectI {
-    RectI { top: monitor_top.min(window.top), ..window }
+pub fn hover_zone(window: RectI, area: RectI, side: IslandSide) -> RectI {
+    match side {
+        IslandSide::Top => RectI { top: area.top.min(window.top), ..window },
+        IslandSide::Left => RectI { left: area.left.min(window.left), ..window },
+        IslandSide::Right => RectI { right: area.right.max(window.right), ..window },
+    }
+}
+
+/// The same for a closed island at the left or right: from the edge of the
+/// screen, and at least `catch` px of it, but only beside a bar, where nothing
+/// stops the pointer.
+pub fn catch_beside(island: RectI, area: RectI, monitor: RectI, side: IslandSide, catch: i32) -> RectI {
+    match side {
+        IslandSide::Left if area.left > monitor.left => RectI { right: island.right.max(area.left + catch), ..island },
+        IslandSide::Right if area.right < monitor.right => RectI { left: island.left.min(area.right - catch), ..island },
+        _ => island,
+    }
 }
 
 /// The area that counts as "on" the closed island. At the screen's top edge
@@ -240,14 +257,14 @@ mod tests {
 
     #[test]
     fn only_a_visible_click_target_takes_clicks() {
-        for (mode, popup, through) in [
-            (OpenOn::Hover, false, true),
-            (OpenOn::Hover, true, false),
+        for (mode, slim, through) in [
+            (OpenOn::Hover, false, false),
+            (OpenOn::Hover, true, true),
             (OpenOn::Click, false, false),
             (OpenOn::Click, true, false),
         ] {
-            assert_eq!(closed_click_through(mode, popup, false), through);
-            assert!(closed_click_through(mode, popup, true), "hidden or paused");
+            assert_eq!(closed_click_through(mode, slim, false), through);
+            assert!(closed_click_through(mode, slim, true), "hidden or paused");
         }
     }
 
@@ -285,7 +302,10 @@ mod tests {
     #[test]
     fn hover_zone_reaches_the_monitor_top() {
         let w = RectI { left: 600, top: 10, right: 1300, bottom: 335 };
-        let z = hover_zone(w, 0);
+        let area = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let z = hover_zone(w, area, IslandSide::Top);
+        assert_eq!(hover_zone(w, area, IslandSide::Left), RectI { left: 0, ..w });
+        assert_eq!(hover_zone(w, area, IslandSide::Right), RectI { right: 1920, ..w });
         assert_eq!(z, RectI { left: 600, top: 0, right: 1300, bottom: 335 });
         assert!(z.contains(900, 3), "pointer on the slim line counts as inside the open island");
     }

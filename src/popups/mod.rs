@@ -268,7 +268,7 @@ fn draw_small(p: &mut Painter, r: RectF, c: &PopupContent) {
 pub fn draw(p: &mut Painter, r: RectF, k: &PopupKind) {
     let c = popup_content(k);
     if k.size() == SizeClass::Level {
-        return draw_small(p, r, &c);
+        return if r.h > r.w { crate::ui::stand::draw_level(p, r, &c) } else { draw_small(p, r, &c) };
     }
     let theme = p.theme.clone();
     let accent = match k {
@@ -295,8 +295,20 @@ pub fn draw(p: &mut Painter, r: RectF, k: &PopupKind) {
     let text_w = r.x + r.w - 16.0 - text_x;
     let title = TextStyle { size: 13.0, weight: 600, color: theme.text, ..TextStyle::default() };
     let sub = TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..TextStyle::default() };
-    p.text(&c.title, RectF { x: text_x, y: r.y + 10.0, w: text_w, h: 20.0 }, &title);
-    p.text(&c.detail, RectF { x: text_x, y: r.y + 30.0, w: text_w, h: 18.0 }, &sub);
+    // At a side of the screen it is narrower, and has a line more.
+    let more = r.w < 300.0;
+    let top = r.y + if more { (r.h - 52.0) / 2.0 } else { 10.0 };
+    p.text(&c.title, RectF { x: text_x, y: top, w: text_w, h: 20.0 }, &title);
+    let detail = RectF { x: text_x, y: top + 20.0, w: text_w, h: if more { 32.0 } else { 18.0 } };
+    if !more {
+        return p.text(&c.detail, detail, &sub);
+    }
+    if let Some(l) = p.lines(&c.detail, text_w, &sub) {
+        // Two lines, however long it is.
+        p.push_clip(detail);
+        p.draw_lines(&l, detail.x, detail.y, theme.subtext);
+        p.pop_clip();
+    }
 }
 
 #[cfg(test)]

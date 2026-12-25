@@ -79,13 +79,23 @@ pub struct IslandVisual {
     /// The next shape goes with its content at once (see
     /// `snap_content_next_shape`).
     snap_content: bool,
-    /// The content's upper part and the rest, and how far down (physical px)
-    /// one ends and the other begins (`split_content`).
-    halves: Option<(SpriteVisual, SpriteVisual, f32)>,
+    /// The tabs' part of the content and the rest, and where (physical px) one
+    /// ends and the other begins (`split_content`).
+    halves: Option<(SpriteVisual, SpriteVisual, Cut)>,
+    /// Where a carried island would go.
+    ghost: Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
     /// The island's size as last set.
     shape_size: Vector2,
     /// How long its animations take next to the usual ones.
     pace: f32,
+}
+
+/// The tabs' part of the content: so much of its top, left or right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cut {
+    Top(f32),
+    Left(f32),
+    Right(f32),
 }
 
 fn color(c: Rgba) -> Color {
@@ -268,6 +278,7 @@ impl IslandVisual {
             content_after: None,
             snap_content: false,
             halves: None,
+            ghost: None,
             spinner: None,
             spinner_on: false,
             shape_size: Vector2 { x: 0.0, y: 0.0 },
@@ -646,17 +657,23 @@ impl IslandVisual {
         let Some((above, below, at)) = &self.halves else { return self.content.SetBrush(&brush) };
         // Both show the same drawing, each its own part: nothing is drawn twice.
         let c = &self.dev_compositor;
-        for (half, top, bottom) in [(above, 0.0, h - at), (below, *at, 0.0)] {
+        // What each leaves out at the left, top, right and bottom.
+        let (tabs, rest) = match *at {
+            Cut::Top(at) => ([0.0, 0.0, 0.0, h - at], [0.0, at, 0.0, 0.0]),
+            Cut::Left(at) => ([0.0, 0.0, w - at, 0.0], [at, 0.0, 0.0, 0.0]),
+            Cut::Right(at) => ([w - at, 0.0, 0.0, 0.0], [0.0, 0.0, at, 0.0]),
+        };
+        for (half, [left, top, right, bottom]) in [(above, tabs), (below, rest)] {
             half.SetBrush(&brush)?;
             half.SetSize(Vector2 { x: w, y: h })?;
-            half.SetClip(&c.CreateInsetClipWithInsets(0.0, top, 0.0, bottom)?)?;
+            half.SetClip(&c.CreateInsetClipWithInsets(left, top, right, bottom)?)?;
         }
         Ok(())
     }
 
-    /// From the next `resize_content` on, what is below `at` (physical px) can
-    /// come in by itself (`enter`), while the tabs above it stay.
-    pub fn split_content(&mut self, at: f32) -> Result<()> {
+    /// From the next `resize_content` on, what is beyond the tabs' part `at` can
+    /// come in by itself (`enter`), while the tabs stay.
+    pub fn split_content(&mut self, at: Cut) -> Result<()> {
         if let Some(halves) = &mut self.halves {
             halves.2 = at;
             return Ok(());
@@ -674,11 +691,14 @@ impl IslandVisual {
     /// the right, -1 the left) and fades in. Windows moves it: at the
     /// display's own rate, and with no work of ours.
     pub fn enter(&self, from: f32, scale: f32) -> Result<()> {
-        let Some((_, below, _)) = &self.halves else { return Ok(()) };
+        let Some((_, below, cut)) = &self.halves else { return Ok(()) };
         let c = &self.dev_compositor;
+        // The way the tabs go: beside a column of them, up and down.
+        let by = from * ENTER_BY * scale;
+        let start = if matches!(cut, Cut::Top(_)) { Vector3 { x: by, y: 0.0, z: 0.0 } } else { Vector3 { x: 0.0, y: by, z: 0.0 } };
         let soft = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.1, y: 0.9 }, Vector2 { x: 0.2, y: 1.0 })?;
         let slide = c.CreateVector3KeyFrameAnimation()?;
-        slide.InsertKeyFrame(0.0, Vector3 { x: from * ENTER_BY * scale, y: 0.0, z: 0.0 })?;
+        slide.InsertKeyFrame(0.0, start)?;
         slide.InsertKeyFrameWithEasingFunction(1.0, Vector3::default(), &soft)?;
         slide.SetDuration(TimeSpan { duration: ENTER_MS * 10_000 })?;
         below.StartAnimation(&HSTRING::from("Offset"), &slide)?;
@@ -687,6 +707,36 @@ impl IslandVisual {
         show.InsertKeyFrame(1.0, 1.0)?;
         show.SetDuration(TimeSpan { duration: ENTER_FADE_MS * 10_000 })?;
         below.StartAnimation(&HSTRING::from("Opacity"), &show)
+    }
+
+    /// Marks the place at `r` (physical px in the window) where a carried island
+    /// would go; it glides from one to the next. `None` takes the mark away.
+    pub fn set_ghost(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba) -> Result<()> {
+        let Some(r) = r else {
+            if let Some((g, _)) = self.ghost.take() {
+                self.root.Children()?.Remove(&g)?;
+            }
+            return Ok(());
+        };
+        let c = &self.dev_compositor;
+        let (off, size) = (Vector3 { x: r.x, y: r.y, z: 0.0 }, Vector2 { x: r.w, y: r.h });
+        if let Some((g, geo)) = &self.ghost {
+            geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+            g.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
+            return g.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?);
+        }
+        let (g, geo) = (c.CreateSpriteVisual()?, c.CreateRoundedRectangleGeometry()?);
+        g.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+        g.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+        geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+        let follow = c.CreateExpressionAnimationWithExpression(&HSTRING::from("ghost.Size"))?;
+        follow.SetReferenceParameter(&HSTRING::from("ghost"), &g)?;
+        geo.StartAnimation(&HSTRING::from("Size"), &follow)?;
+        g.SetOffset(off)?;
+        g.SetSize(size)?;
+        self.root.Children()?.InsertAtBottom(&g)?;
+        self.ghost = Some((g, geo));
+        Ok(())
     }
 
     pub fn content_surface(&self) -> &CompositionDrawingSurface {
@@ -772,7 +822,7 @@ mod tests {
     fn live_new_content_comes_in_and_the_tabs_stay() {
         use crate::ui::painter::{TextCache, draw_on};
         let (stage, mut v) = Stage::new();
-        v.split_content(20.0).unwrap();
+        v.split_content(Cut::Top(20.0)).unwrap();
         v.resize_content(&stage.dev, W as f32, H as f32).unwrap();
         v.set_theme(&solid(Rgba(0, 0, 0, 255))).unwrap();
         v.set_shape(Vector2 { x: W as f32, y: H as f32 }, Vector2 { x: 0.0, y: 0.0 }, 0.0, None, 0.0, false).unwrap();

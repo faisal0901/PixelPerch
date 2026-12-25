@@ -14,6 +14,8 @@ const LOW: f32 = 10.0;
 const BETWEEN: f32 = 7.0;
 const HEAD: f32 = 24.0;
 const WORDS: f32 = 17.0;
+/// A warning's sign takes this much before its words.
+const OFF: f32 = 22.0;
 const PRESS_H: f32 = 34.0;
 const MODE_H: f32 = 36.0;
 const MODES_W: f32 = 274.0;
@@ -144,16 +146,33 @@ impl AgentPanel {
         }
     }
 
+    /// The same, laid out for a card with room for words `w` wide: a warning is
+    /// never cut short.
+    fn ask_lines(&self, p: &Painter, w: f32) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        let (words, tint) = self.ask_words(p.theme);
+        let risky = tint == RED;
+        let st = TextStyle { size: 12.5, weight: if risky { 600 } else { 400 }, ..TextStyle::default() };
+        if words.is_empty() { None } else { p.lines(&words, w - if risky { OFF } else { 0.0 }, &st) }
+    }
+
+    /// Where there is little room the buttons need two rows: how much more that is.
+    fn second_row(&self) -> f32 {
+        let folder = self.asks.front().is_some_and(|a| a.q.may_folder());
+        if self.stands && (self.stage == Stage::Why || self.stage == Stage::Always && folder) { PRESS_H + 6.0 } else { 0.0 }
+    }
+
     /// How tall the card is, in room `r`, and of that what it shows.
     pub(super) fn ask_h(&mut self, p: &Painter, r: RectF) -> (f32, f32) {
         let Some(q) = self.asks.front().map(|a| &a.q) else { return (0.0, 0.0) };
-        let rest = TOP + HEAD + BETWEEN + if self.ask_words(p.theme).0.is_empty() { 0.0 } else { WORDS + BETWEEN } + BETWEEN + PRESS_H + LOW;
+        let words = self.ask_lines(p, r.w - 28.0).map_or(0.0, |l| measure(&l).1.max(WORDS) + BETWEEN);
+        let rest = self.second_row() + TOP + HEAD + BETWEEN + words + BETWEEN + PRESS_H + LOW;
         let need = if q.diff.lines.is_empty() {
             p.lines(&q.what, r.w - 44.0, &MONO).map_or(18.0, |l| measure(&l).1) + 14.0
         } else {
             q.diff.lines.len() as f32 * CODE_H + 8.0
         };
-        let shown = need.min((r.h - rest).max(CODE_H + 8.0));
+        let most = if self.stands { r.h * 0.62 } else { r.h };
+        let shown = need.min((most - rest).max(CODE_H + 8.0));
         self.ask_most = need - shown;
         self.ask_scroll = self.ask_scroll.clamp(0.0, self.ask_most);
         (rest + shown, shown)
@@ -166,7 +185,8 @@ impl AgentPanel {
         self.ask_in = eased(self.ask_in, 100.0, self.dt);
         self.moving |= self.ask_in != 100.0;
         let more = self.is_more();
-        let (words, tint) = self.ask_words(&theme);
+        let tint = self.ask_words(&theme).1;
+        let words = self.ask_lines(p, r.w - 28.0);
         p.faded(r, self.ask_in / 100.0, |p| {
             p.round_rect(r, RADIUS, faint(theme.text, 0x1A));
             p.round_rect_stroke(r, RADIUS, 1.0, faint(ORANGE, 0x80));
@@ -183,7 +203,7 @@ impl AgentPanel {
             let small = TextStyle { size: 12.5, color: theme.subtext, ..TextStyle::default() };
             let mut end = stop.x - 8.0;
             if self.asks.len() > 1 {
-                let count = format!("1 dari {}", self.asks.len());
+                let count = if self.stands { format!("1/{}", self.asks.len()) } else { format!("1 dari {}", self.asks.len()) };
                 let w = p.text_width(&count, &small).ceil() + 1.0;
                 p.text(&count, RectF { x: end - w, w, ..head }, &small);
                 end -= w + 8.0;
@@ -192,7 +212,11 @@ impl AgentPanel {
             let x = head.x + 26.0;
             let w = (p.text_width(&q.title(), &st).ceil() + 1.0).min(end - x);
             p.text(&q.title(), RectF { x, w, ..head }, &st);
-            p.text(&q.place(), RectF { x: x + w + 8.0, w: (end - x - w - 8.0).max(0.0), ..head }, &small);
+            let left = end - x - w - 8.0;
+            // Two letters of it are no help.
+            if left > 40.0 {
+                p.text(&q.place(), RectF { x: x + w + 8.0, w: left, ..head }, &small);
+            }
 
             let field = RectF { x: r.x + 10.0, y: head.y + HEAD + BETWEEN, w: r.w - 20.0, h: shown };
             // Lines of a change go up to its sides.
@@ -214,17 +238,19 @@ impl AgentPanel {
             }
 
             let mut y = field.y + shown + BETWEEN;
-            if !words.is_empty() {
+            if let Some(l) = &words {
                 let line = RectF { x: r.x + 14.0, y, w: r.w - 28.0, h: WORDS };
                 let risky = tint == RED;
                 if risky {
                     p.icon(GLYPH_DANGER, RectF { w: 15.0, ..line }, 13.0, RED);
                 }
-                let off = if risky { 22.0 } else { 0.0 };
-                p.text(&words, RectF { x: line.x + off, w: line.w - off, ..line }, &TextStyle { color: tint, weight: if risky { 600 } else { 400 }, ..small });
-                y += WORDS + BETWEEN;
+                p.draw_lines(l, line.x + if risky { OFF } else { 0.0 }, y.round(), tint);
+                y += measure(l).1.max(WORDS) + BETWEEN;
             }
-            let row = RectF { x: r.x + 10.0, y, w: r.w - 20.0, h: PRESS_H };
+            // Above the buttons, over the whole width, when they have two rows.
+            let above = RectF { x: r.x + 10.0, y, w: r.w - 20.0, h: PRESS_H };
+            let two = self.second_row();
+            let row = RectF { y: y + two, ..above };
             let right = |p: &mut Painter, end: f32, words: &str, look: Look, say: Say, hits: &mut Vec<HitRegion>| {
                 let w = press_w(p, words, look);
                 press(p, RectF { x: end - w, w, ..row }, words, look, q.id, say, hits);
@@ -246,15 +272,22 @@ impl AgentPanel {
                 }
                 Stage::Always => {
                     press(p, RectF { w: press_w(p, "Batal", Look::Quiet), ..row }, "Batal", Look::Quiet, q.id, Say::Back, hits);
-                    let end = if q.may_folder() { right(p, end, "Selalu di folder ini", Look::Quiet, Say::Folder, hits) } else { end };
+                    let end = match q.may_folder() {
+                        true if two > 0.0 => {
+                            press(p, above, "Selalu di folder ini", Look::Quiet, q.id, Say::Folder, hits);
+                            end
+                        }
+                        true => right(p, end, "Selalu di folder ini", Look::Quiet, Say::Folder, hits),
+                        false => end,
+                    };
                     right(p, end, "Selama chat ini", Look::Quiet, Say::Chat, hits);
                 }
                 Stage::Why => {
                     let end = right(p, end, "Tolak", Look::Main, Say::No, hits);
                     let end = right(p, end, "Batal", Look::Quiet, Say::Back, hits);
-                    self.why_at = RectF { w: end - row.x, ..row };
+                    self.why_at = if two > 0.0 { above } else { RectF { w: end - row.x, ..row } };
                     p.round_rect(self.why_at, PRESS_H / 2.0, faint(theme.text, 0x2C));
-                    let words = RectF { x: row.x + 14.0, w: self.why_at.w - 28.0, ..row };
+                    let words = RectF { x: self.why_at.x + 14.0, w: self.why_at.w - 28.0, ..self.why_at };
                     self.why.draw(p, words, WHY, 13.5);
                     // The field drops its hint with the first click; here it stays until there is a word.
                     if self.why.active() && self.why.text.is_empty() {
@@ -280,7 +313,7 @@ impl AgentPanel {
         let menu = self.pop_at;
         let x = menu.x + menu.w + 6.0;
         let h = MODES.len() as f32 * MODE_H + 8.0;
-        let at = RectF { x, y: menu.y + menu.h - h, w: MODES_W.min(r.x + r.w - x), h };
+        let at = if self.stands { RectF { x: r.x, y: menu.y - h - 6.0, w: MODES_W.min(r.w), h } } else { RectF { x, y: menu.y + menu.h - h, w: MODES_W.min(r.x + r.w - x), h } };
         self.side_at = at;
         hits.push(hit(at, AgentAction::Nothing));
         let theme = p.theme.clone();

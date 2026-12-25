@@ -18,8 +18,9 @@ use crate::ui::painter::{Align, Painter, TextStyle};
 
 /// More of a command than this is not shown, and then it is said.
 const MOST_SHOWN: usize = 8000;
-/// The card on the closed island.
+/// The card on the closed island, and on one at a side of the screen.
 pub const POPUP_SIZE: (f32, f32) = (420.0, 129.0);
+pub const SIDE_SIZE: (f32, f32) = (300.0, 129.0);
 const PAD: f32 = 14.0;
 const PRESS_H: f32 = 32.0;
 
@@ -382,8 +383,14 @@ pub fn draw_popup(p: &mut Painter, r: RectF, q: &Question, hits: &mut Vec<HitReg
     }
     let st = TextStyle { size: 13.5, weight: 600, color: if q.danger.is_some() { RED } else { theme.text }, ..TextStyle::default() };
     let title = q.danger.map_or_else(|| q.title(), String::from);
-    let w = (p.text_width(&title, &st).ceil() + 1.0).min(head.w - 26.0);
-    p.text(&title, RectF { x: head.x + 26.0, w, ..head }, &st);
+    let wide = p.text_width(&title, &st).ceil() + 1.0;
+    let w = wide.min(head.w - 26.0);
+    // Too long for one line: a warning is read to its end.
+    let small = TextStyle { size: 12.5, ..st };
+    match p.lines(&title, w, &small).filter(|_| wide > w) {
+        Some(l) => p.draw_lines(&l, head.x + 26.0, r.y + 6.0, st.color),
+        None => p.text(&title, RectF { x: head.x + 26.0, w, ..head }, &st),
+    }
     let left = head.w - 26.0 - w - 12.0;
     if left > 30.0 {
         p.text(&q.folder, RectF { x: head.x + 38.0 + w, w: left, ..head }, &TextStyle { size: 12.5, weight: 400, color: theme.subtext, align: Align::Right, ..st });
@@ -407,7 +414,7 @@ pub fn draw_popup(p: &mut Painter, r: RectF, q: &Question, hits: &mut Vec<HitReg
     let (words, say) = match (whole, q.danger.is_none() && q.may_always()) {
         (true, true) => ("Selalu", Some(Say::Always)),
         (true, false) => ("", None),
-        (false, _) => ("Lihat isinya", Some(Say::Look)),
+        (false, _) => (if r.w < 350.0 { "Lihat" } else { "Lihat isinya" }, Some(Say::Look)),
     };
     // A change is there to be looked at, but may be allowed by its file.
     let main = if whole || (edit && q.may_always()) { Some(if q.danger.is_some() { ("Tetap izinkan", Look::Risk) } else { ("Izinkan", Look::Main) }) } else { None };

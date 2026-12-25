@@ -18,6 +18,14 @@ const TAB_LIGHT_R: f32 = 9.0;
 /// Kept free on both sides of the tabs: an arrow to update with fits there.
 const SIDE: f32 = 44.0;
 
+/// The tabs of an island at the left or right side, one below the other.
+pub const RAIL_W: f32 = 46.0;
+const RAIL_TOP: f32 = 34.0;
+const RAIL_END: f32 = 14.0;
+const RAIL_SPOT: f32 = 30.0;
+/// To take hold of the island with.
+const GRIP: f32 = 24.0;
+
 const UPDATE_W: f32 = 64.0;
 const ARROW_W: f32 = 24.0;
 const INK: Rgba = Rgba(0x10, 0x10, 0x12, 0xFF);
@@ -100,6 +108,42 @@ impl TabSlide {
     }
 }
 
+/// The handle to carry the island with; the light under it says it can be taken.
+fn draw_grip(p: &mut Painter, r: RectF, glyph: char, hits: &mut Vec<HitRegion>) {
+    let c = p.theme.subtext;
+    p.icon(glyph, r, 12.0, Rgba(c.0, c.1, c.2, 0xB0));
+    p.light_as(r, 8.0);
+    hits.push(HitRegion { rect: r, action: Action::Grip, drag: false });
+}
+
+/// How far apart `tabs` tabs stand in a column `h` high.
+fn rail_step(h: f32, tabs: usize) -> f32 {
+    ((h - RAIL_TOP - RAIL_END) / tabs.max(1) as f32).min(RAIL_SPOT + 6.0)
+}
+
+/// The tabs in a column beside the edge of the screen, at the `left` of the
+/// island or at its right; returns the rest of it.
+pub fn draw_rail(p: &mut Painter, full: RectF, left: bool, order: &[PanelId], active: PanelId, marker: Option<Marker>, hits: &mut Vec<HitRegion>) -> RectF {
+    let theme = p.theme.clone();
+    let rail = RectF { x: if left { full.x } else { full.x + full.w - RAIL_W }, w: RAIL_W, ..full };
+    let step = rail_step(full.h, order.len());
+    let side = RAIL_SPOT.min(step);
+    let spot = |slot: f32| RectF { x: rail.x + (RAIL_W - side) / 2.0, y: full.y + RAIL_TOP + slot * step + (step - side) / 2.0, w: side, h: side };
+    draw_grip(p, RectF { x: rail.x + (RAIL_W - GRIP) / 2.0, y: full.y + 8.0, w: GRIP, h: GRIP }, '\u{E76F}', hits);
+    let on = marker.unwrap_or_else(|| Marker::resting(order.iter().position(|id| *id == active).unwrap_or(0)));
+    let at = spot(on.slot);
+    let more = 8.0 * on.stretch;
+    p.round_rect(RectF { y: at.y - more / 2.0, h: at.h + more, ..at }, 10.0, Rgba(theme.text.0, theme.text.1, theme.text.2, 0x2A));
+    for (i, &id) in order.iter().enumerate() {
+        let r = spot(i as f32);
+        p.icon(id.glyph(), r, 15.0, if id == active { theme.text } else { theme.subtext });
+        p.light_as(r, 10.0);
+        hits.push(HitRegion { rect: RectF { x: rail.x, y: r.y - (step - side) / 2.0, w: RAIL_W, h: step }, action: Action::SelectTab(id), drag: false });
+    }
+    // The column has room of its own around its signs.
+    RectF { x: if left { rail.x + RAIL_W + 4.0 } else { full.x + 14.0 }, y: full.y + 16.0, w: full.w - RAIL_W - 18.0, h: full.h - 30.0 }
+}
+
 /// Draws tab icons centred in the top row (the active one bright with a dot
 /// under it) and returns the remaining area.
 pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelId, marker: Option<Marker>, hits: &mut Vec<HitRegion>) -> RectF {
@@ -125,6 +169,7 @@ pub fn draw_tabs(p: &mut Painter, full: RectF, order: &[PanelId], active: PanelI
         hits.push(HitRegion { rect: r, action: Action::SelectTab(id), drag: false });
         x += step;
     }
+    draw_grip(p, RectF { x: full.x + 14.0, y: full.y + 9.0, w: GRIP, h: GRIP }, '\u{E784}', hits);
     // The same room at the sides and below (#22).
     RectF { x: full.x + PANEL_INSET, y: full.y + TAB_ROW_HEIGHT + 6.0, w: full.w - 2.0 * PANEL_INSET, h: full.h - TAB_ROW_HEIGHT - 6.0 - PANEL_INSET }
 }

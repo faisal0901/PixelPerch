@@ -475,7 +475,14 @@ impl Panel for CalendarPanel {
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let today = Day::today();
-        let left = RectF { w: DAY_W, ..area };
+        // The month beside the day, or above it.
+        let stands = crate::layout::stands(area);
+        let month_h = (area.h * 0.46).min(250.0);
+        let (left, right) = if stands {
+            (RectF { y: area.y + month_h + 14.0, h: area.h - month_h - 14.0, ..area }, RectF { h: month_h, ..area })
+        } else {
+            (RectF { w: DAY_W, ..area }, RectF { x: area.x + DAY_W + GAP, w: area.w - DAY_W - GAP, ..area })
+        };
         self.day_area = left;
         self.draw_day(p, RectF { h: DAY_H, ..left }, today);
         let write = RectF { y: left.y + left.h - WRITE_H, h: WRITE_H, ..left };
@@ -490,7 +497,6 @@ impl Panel for CalendarPanel {
             None => self.draw_reminders(p, list, hits),
         }
         self.draw_write(p, write, hits);
-        let right = RectF { x: area.x + DAY_W + GAP, w: area.w - DAY_W - GAP, ..area };
         self.grid_h = (right.h - HEAD_H - 2.0 - NAMES_H).max(1.0);
         if let Some(at) = self.month_pos {
             self.month = month_from(at.round() as i32);

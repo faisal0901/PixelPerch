@@ -14,7 +14,7 @@ use super::agy::Model;
 use super::ask::{Allowed, Answer, Asked, GLYPH_COMMAND, Question, Say};
 use super::markdown;
 use super::models::{self, Engine, Level, Line, Pick};
-use super::parts::{COLORS, GLYPH_TEAM, draw_faces, APART, Bubble, CLAY, CODE_H, Chip, GREEN, Message, ORANGE, OVER, SAID, STEP_H, TILE_H, draw_code, draw_step, draw_tiles, faint, measure, raised, summary};
+use super::parts::{COLORS, GLYPH_TEAM, draw_faces, APART, Bubble, CLAY, CODE_H, Chip, GREEN, Message, ORANGE, OVER, SAID, STEP_H, TILE_H, draw_code, draw_step, draw_tiles, faint, look, measure, raised, summary};
 use super::run::{self, Leave, News, Run, Task};
 use super::stream::{self, Kind, State, Step, Update};
 use super::team::{self, Crew, Desk, Member, Team};
@@ -280,6 +280,8 @@ pub struct AgentPanel {
     ask_scroll: f32,
     ask_most: f32,
     allowed: Allowed,
+    /// Drawn narrow and tall: the box has its buttons below the words.
+    stands: bool,
     /// Where the pointer was before the wheel turned.
     pointer: (f32, f32),
     /// The page before the team's.
@@ -883,14 +885,32 @@ impl AgentPanel {
         quiet(p, low, GLYPH_ADD, AgentAction::Open(Pop::Menu), hits);
         let st = TextStyle { size: 13.0, weight: 500, color: faint(theme.text, 0xE0), ..TextStyle::default() };
         let (name, effort) = if self.kept.together { ("Orchestrator".into(), String::new()) } else { models::named(&self.picked(), &self.kept.offered) };
-        let faces = if self.kept.together { self.faces() } else { Vec::new() };
+        let mut faces = if self.kept.together { self.faces() } else { Vec::new() };
+        let mode = &MODES[self.mode()];
+        let mode_w = match mode.id {
+            USUAL => 0.0,
+            // Only its sign where there is little room.
+            _ if self.stands => TOOL,
+            _ => p.text_width(mode.name, &TextStyle { size: 12.5, weight: 600, ..TextStyle::default() }).ceil() + 43.0,
+        };
+        let room = b.w - 2.0 * (TOOL + 8.0) - 6.0 - mode_w;
+        if self.stands && mode_w > 0.0 {
+            faces.clear();
+        }
         // Room for the sign of a team before the words, and its faces after them.
-        let (sign, crowd) = if faces.is_empty() { (0.0, 0.0) } else { (23.0, faces.len() as f32 * 13.0 + 12.0) };
+        let sign = if self.kept.together { 23.0 } else { 0.0 };
+        let crowd = if faces.is_empty() { 0.0 } else { faces.len() as f32 * 13.0 + 12.0 };
         let (w, e) = ((p.text_width(&name, &st).ceil() + 1.0).min(170.0), if effort.is_empty() { crowd } else { p.text_width(&effort, &st).ceil() + 7.0 });
+        let (w, e) = if sign + w + e + 34.0 > room { (w.min(room - sign - 34.0), 0.0) } else { (w, e) };
+        if e == 0.0 {
+            faces.clear();
+        }
         let model = RectF { x: low.x + TOOL + 2.0, w: sign + w + e + 34.0, ..low };
         p.light_as(model, TOOL / 2.0);
-        if !faces.is_empty() {
+        if sign > 0.0 {
             p.icon(GLYPH_TEAM, RectF { x: model.x + 10.0, w: 16.0, ..model }, 14.0, CLAY);
+        }
+        if !faces.is_empty() {
             let ground = raised(&theme);
             draw_faces(p, model.x + sign + w + 18.0, model.y + 7.0, 18.0, &faces, ground);
         }
@@ -898,20 +918,19 @@ impl AgentPanel {
         p.text(&effort, RectF { x: model.x + 16.0 + w, w: e, ..model }, &TextStyle { weight: 400, color: theme.subtext, ..st });
         p.icon(GLYPH_DOWN, RectF { x: model.x + sign + w + e + 14.0, w: 12.0, ..model }, 8.0, theme.subtext);
         hits.push(hit(model, AgentAction::Open(Pop::Model)));
-        let mode = &MODES[self.mode()];
-        if mode.id != USUAL {
+        if mode_w > 0.0 {
             // Not the usual way, so it is said.
             let st = TextStyle { size: 12.5, weight: 600, color: CLAY, ..TextStyle::default() };
-            let w = p.text_width(mode.name, &st).ceil() + 1.0;
-            let pill = RectF { x: model.x + model.w + 4.0, y: low.y + 2.0, w: w + 42.0, h: 28.0 };
+            let w = mode_w - 42.0;
+            let pill = RectF { x: model.x + model.w + 4.0, y: low.y + 2.0, w: mode_w, h: 28.0 };
             p.round_rect(pill, 14.0, faint(CLAY, 0x30));
             let glyph = match mode.id {
                 "ask" => GLYPH_ASK,
                 "auto" => GLYPH_MODEL,
                 _ => GLYPH_PLAN,
             };
-            p.icon(glyph, RectF { x: pill.x + 11.0, w: 14.0, ..pill }, 12.0, CLAY);
-            p.text(mode.name, RectF { x: pill.x + 30.0, w, ..pill }, &st);
+            p.icon(glyph, if self.stands { pill } else { RectF { x: pill.x + 11.0, w: 14.0, ..pill } }, 12.0, CLAY);
+            p.text(if self.stands { "" } else { mode.name }, RectF { x: pill.x + 30.0, w: w.max(0.0), ..pill }, &st);
             hits.push(hit(pill, AgentAction::Mode));
         }
         let send = RectF { x: b.x + b.w - TOOL - 8.0, ..low };
@@ -928,7 +947,8 @@ impl AgentPanel {
         }
         let theme = p.theme.clone();
         let logo = r.h >= LOGO + LINE + 17.0;
-        let all = LINE + if logo { LOGO + 9.0 } else { 0.0 };
+        let lines = if self.stands { 2.0 } else { 1.0 };
+        let all = lines * LINE + if logo { LOGO + 9.0 } else { 0.0 };
         let mut y = r.y + ((r.h - all) / 2.0).floor();
         if logo {
             self.brands.draw(p, self.picked().engine.brand(), RectF { x: r.x + ((r.w - LOGO) / 2.0).round(), y, w: LOGO, h: LOGO });
@@ -940,13 +960,23 @@ impl AgentPanel {
         let wide = |p: &Painter, s: &str| p.text_width(s, &st).ceil() + 1.0;
         let (a, f, e) = (wide(p, ask), wide(p, &folder).min(190.0), wide(p, end));
         let mut x = r.x + ((r.w - (a + 6.0 + f + 18.0 + e)) / 2.0).round();
-        let line = RectF { x, y, w: a, h: LINE };
-        p.text(ask, line, &st);
-        x += a + 6.0;
+        let mut line = RectF { x, y, w: a, h: LINE };
+        if self.stands {
+            // The folder below the question.
+            p.text("Mau ngerjain apa", RectF { x: r.x, w: r.w, ..line }, &TextStyle { align: Align::Center, ..st });
+            line.y += LINE;
+            let di = wide(p, "di");
+            x = r.x + ((r.w - (di + 6.0 + f + 18.0 + e)) / 2.0).round();
+            p.text("di", RectF { x, w: di, ..line }, &st);
+            x += di + 6.0;
+        } else {
+            p.text(ask, line, &st);
+            x += a + 6.0;
+        }
         let name = RectF { x: x - 6.0, w: f + 24.0, ..line };
         p.light_as(name, 9.0);
         p.text(&folder, RectF { x, w: f, ..line }, &TextStyle { color: CLAY, ..st });
-        p.icon(GLYPH_DOWN, RectF { x: x + f + 3.0, y: y + 2.0, w: 12.0, h: LINE }, 9.0, CLAY);
+        p.icon(GLYPH_DOWN, RectF { x: x + f + 3.0, y: line.y + 2.0, w: 12.0, h: LINE }, 9.0, CLAY);
         hits.push(hit(name, AgentAction::Open(Pop::Folder)));
         p.text(end, RectF { x: x + f + 18.0, w: e, ..line }, &st);
     }
@@ -1010,7 +1040,10 @@ impl AgentPanel {
         let bottom = r.y + r.h - TOOL - 12.0;
         let at = match what {
             Pop::Menu => RectF { x: r.x, y: bottom - h, w: MENU_W, h },
-            Pop::Model | Pop::Folder => RectF { x: r.x + ((r.w - 340.0) / 2.0).round(), y: r.y + ((r.h - h) / 2.0).floor(), w: 340.0, h },
+            Pop::Model | Pop::Folder => {
+                let w = r.w.min(340.0);
+                RectF { x: r.x + ((r.w - w) / 2.0).round(), y: r.y + ((r.h - h) / 2.0).floor(), w, h }
+            }
         };
         self.pop_at = at;
         hits.push(hit(at, AgentAction::Nothing));
@@ -1063,8 +1096,8 @@ impl AgentPanel {
         let now = self.picked();
         let all: f32 = lines.iter().map(line_h).sum();
         let bottom = r.y + r.h - TOOL - 12.0;
-        let h = (all + 10.0).min(MODELS_H);
-        let at = RectF { x: r.x, y: bottom - h, w: MODELS_W, h };
+        let h = (all + 10.0).min(if self.stands { 0.5 * r.h } else { MODELS_H });
+        let at = RectF { x: r.x, y: bottom - h, w: MODELS_W.min(r.w), h };
         let list = RectF { x: at.x + 5.0, y: at.y + 5.0, w: at.w - 10.0, h: h - 10.0 };
         self.pop_scroll = self.pop_scroll.clamp(0.0, (all - list.h).max(0.0));
         let (faces, leads) = (self.faces(), matches!(self.side.and_then(|i| lines.get(i)), Some(Line::Team { .. })));
@@ -1075,13 +1108,19 @@ impl AgentPanel {
             _ => &[],
         };
         let side_h = levels.len() as f32 * MODEL_H + 10.0 + if leads { 42.0 } else { 0.0 };
-        let side = if levels.is_empty() { RectF::default() } else { RectF { x: at.x + at.w + 6.0, y: bottom - side_h, w: LEVELS_W.min(r.w - at.w - 6.0), h: side_h } };
+        let side = match levels {
+            [] => RectF::default(),
+            // Beside the list, or above it.
+            _ if self.stands => RectF { x: r.x, y: at.y - side_h - 6.0, w: LEVELS_W, h: side_h },
+            _ => RectF { x: at.x + at.w + 6.0, y: bottom - side_h, w: LEVELS_W.min(r.w - at.w - 6.0), h: side_h },
+        };
         (self.pop_at, self.side_at) = (at, side);
         let theme = p.theme.clone();
         let out = self.popped / 100.0;
         let shift = ((1.0 - out) * 8.0).round();
         let mut found = vec![hit(at, AgentAction::Nothing)];
-        p.faded(RectF { x: at.x - 12.0, y: at.y - 12.0, w: MODELS_W + LEVELS_W + 30.0, h: h + 32.0 }, out, |p| {
+        let top = if self.stands && side.h > 0.0 { side.y } else { at.y };
+        p.faded(RectF { x: at.x - 12.0, y: top - 12.0, w: MODELS_W + LEVELS_W + 30.0, h: at.y + h - top + 32.0 }, out, |p| {
             draw_card(p, RectF { y: at.y + shift, ..at });
             let view = RectF { y: list.y + shift, ..list };
             p.push_clip(view);
@@ -1197,8 +1236,8 @@ impl AgentPanel {
         let (bar_h, words_h) = if asks {
             self.ask_h(p, r)
         } else {
-            let words_h = self.grow(p, r.w - BEFORE - AFTER, SAID, REPLY_LINES);
-            ((words_h + 24.0).max(TOOL + 12.0) + self.tray(), words_h)
+            let words_h = self.grow(p, r.w - if self.stands { 32.0 } else { BEFORE + AFTER }, SAID, REPLY_LINES);
+            (if self.stands { words_h + TOOL + 27.0 } else { (words_h + 24.0).max(TOOL + 12.0) } + self.tray(), words_h)
         };
         let view = RectF { h: (r.h - bar_h - GAP).max(0.0), ..r };
         let mut moving = self.moving;
@@ -1294,8 +1333,10 @@ impl AgentPanel {
             p.icon(glyph, RectF { w: 16.0, ..head }, 12.0, tint);
             let st = TextStyle { size: 13.0, color: theme.subtext, ..TextStyle::default() };
             let mut x = head.x + 23.0;
-            for (s, c) in [(&words, theme.subtext), (&wrong, ORANGE)].into_iter().filter(|s| !s.0.is_empty()) {
-                let w = (p.text_width(s, &st).ceil() + 1.0).min(row.x + row.w - 24.0 - x);
+            // What went wrong is not what gets cut short.
+            let kept = if wrong.is_empty() { 0.0 } else { p.text_width(&wrong, &st).ceil() + 9.0 };
+            for (s, c, after) in [(&words, theme.subtext, kept), (&wrong, ORANGE, 0.0)].into_iter().filter(|s| !s.0.is_empty()) {
+                let w = (p.text_width(s, &st).ceil() + 1.0).min(row.x + row.w - 24.0 - after - x);
                 p.text(s, RectF { x, w, ..head }, &TextStyle { color: c, ..st });
                 x += w + 8.0;
             }
@@ -1339,7 +1380,11 @@ impl AgentPanel {
 
     /// Below the chat: the box to write in, and a new chat.
     fn draw_bar(&mut self, p: &mut Painter, r: RectF, words_h: f32, hits: &mut Vec<HitRegion>) {
-        let words = RectF { x: r.x + BEFORE, y: r.y + self.tray + ((r.h - self.tray - words_h) / 2.0).floor(), w: r.w - BEFORE - AFTER, h: words_h };
+        let words = if self.stands {
+            RectF { x: r.x + 16.0, y: r.y + self.tray + 12.0, w: r.w - 32.0, h: words_h }
+        } else {
+            RectF { x: r.x + BEFORE, y: r.y + self.tray + ((r.h - self.tray - words_h) / 2.0).floor(), w: r.w - BEFORE - AFTER, h: words_h }
+        };
         let hint = if self.busy { "Antrekan pesan lain…".to_string() } else { format!("Balas {}…", self.engine.name()) };
         self.draw_box(p, r, words, &hint, SAID, hits);
         // The buttons stay at the bottom while the box grows.
@@ -1455,6 +1500,7 @@ impl Panel for AgentPanel {
             _ => None,
         };
         self.moving = false;
+        self.stands = crate::layout::stands(area);
         match self.page {
             Page::Write => self.draw_write(p, area, hits),
             Page::Task => self.draw_chat(p, area, hits),
@@ -1720,7 +1766,7 @@ impl Panel for AgentPanel {
         // Anywhere in the box but on its buttons counts as on the words.
         let (b, w) = (self.boxed, self.typed);
         let room = match self.page {
-            Page::Write => RectF { y: b.y + self.tray + 4.0, h: b.h - self.tray - TOOL - 12.0, ..b },
+            Page::Write | Page::Task if self.page == Page::Write || self.stands => RectF { y: b.y + self.tray + 4.0, h: b.h - self.tray - TOOL - 12.0, ..b },
             _ if self.page != Page::Task => return false,
             _ => RectF { x: b.x + BEFORE - 4.0, y: b.y + self.tray + 4.0, w: b.w - BEFORE - AFTER + 8.0, h: b.h - self.tray - 4.0 },
         };
@@ -1790,7 +1836,7 @@ impl Panel for AgentPanel {
             Some(Item::Steps(all)) => all.last().and_then(|i| self.steps.get(*i)),
             _ => None,
         };
-        let plain = LiveDetail { brand: Some(self.engine.brand()), team: Vec::new(), asks: false, count: String::new(), what: String::new(), added: 0, removed: 0 };
+        let plain = LiveDetail { brand: Some(self.engine.brand()), team: Vec::new(), asks: false, count: String::new(), what: String::new(), added: 0, removed: 0, sign: None };
         if let Some(a) = self.asks.front() {
             let detail = LiveDetail { brand: None, asks: true, what: a.q.short(), ..plain };
             return Some(Live { art: None, glyph: GLYPH_COMMAND, color: ORANGE, playing: false, title: "Butuh izin".into(), artist: String::new(), detail: Some(detail), lyric: None, next_lyric_ms: None });
@@ -1807,7 +1853,7 @@ impl Panel for AgentPanel {
         let (title, detail) = match step {
             Some(s) => {
                 let name = if s.kind == Kind::Edit || s.kind == Kind::Read { s.what.rsplit('/').next().unwrap_or(&s.what) } else { &s.what };
-                (s.verb.clone(), LiveDetail { what: name.into(), added: s.diff.added, removed: s.diff.removed, ..plain })
+                (s.verb.clone(), LiveDetail { what: name.into(), added: s.diff.added, removed: s.diff.removed, sign: Some(look(s.kind)), ..plain })
             }
             None => (self.vibe().to_string(), plain),
         };
@@ -1843,13 +1889,26 @@ mod tests {
         a.rows.iter().map(|r| r.item.clone()).collect()
     }
 
+    /// At a side of the screen.
+    const TALL: RectF = RectF { x: 0.0, y: 0.0, w: 272.0, h: 530.0 };
+
     fn hits(a: &mut AgentPanel) -> Vec<AgentAction> {
+        // All of it has to fit there too, with the same buttons.
+        let tall = hits_in(a, TALL);
+        let wide = hits_in(a, AREA);
+        for h in wide.iter().filter(|h| matches!(h, AgentAction::Answer(..) | AgentAction::Send | AgentAction::Stop | AgentAction::Pick(_) | AgentAction::UseTeam | AgentAction::May(_)) && !matches!(h, AgentAction::Answer(_, Say::More))) {
+            assert!(tall.contains(h), "{h:?} is missing in {tall:?}");
+        }
+        wide
+    }
+
+    fn hits_in(a: &mut AgentPanel, area: RectF) -> Vec<AgentAction> {
         let mut hits = Vec::new();
         // Each picture has a Direct2D of its own, which refuses another's logos.
         a.brands = Brands::default();
-        shot::take("agent-test", 528, 198, |p| a.draw(p, AREA, &mut hits));
+        shot::take("agent-test", area.w as u32, area.h as u32, |p| a.draw(p, area, &mut hits));
         for h in &hits {
-            assert!(h.rect.x >= -0.01 && h.rect.x + h.rect.w <= AREA.w + 0.01 && h.rect.y >= -0.01 && h.rect.y + h.rect.h <= AREA.h + 0.01, "{h:?}");
+            assert!(h.rect.x >= -0.01 && h.rect.x + h.rect.w <= area.w + 0.01 && h.rect.y >= -0.01 && h.rect.y + h.rect.h <= area.h + 0.01, "{h:?}");
         }
         hits.into_iter().filter_map(|h| if let Action::Agent(a) = h.action { Some(a) } else { None }).collect()
     }
@@ -1951,8 +2010,11 @@ mod tests {
         // One that is too long to be seen at once can't be allowed before it was.
         let (mut long, _said) = asking(command(&"echo baris yang lumayan panjang juga isinya\n".repeat(12)));
         assert_eq!(buttons(&mut long), [Say::Why, Say::More]);
-        long.ask_scroll = long.ask_most;
-        assert_eq!(buttons(&mut long), [Say::Why, Say::Always, Say::Once]);
+        for area in [AREA, TALL] {
+            long.ask_scroll = f32::MAX;
+            let said: Vec<Say> = hits_in(&mut long, area).into_iter().filter_map(|h| if let AgentAction::Answer(_, say) = h { Some(say) } else { None }).collect();
+            assert_eq!(said, [Say::Why, Say::Always, Say::Once]);
+        }
     }
 
     fn offered() -> Vec<Model> {

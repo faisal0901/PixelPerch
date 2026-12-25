@@ -283,6 +283,12 @@ pub struct TileSpec {
 }
 
 pub const TILES_PER_PAGE: usize = 6;
+const TILES_ACROSS: usize = 3;
+/// Twice as many on an island that stands.
+const TILES_PER_TALL_PAGE: usize = 12;
+/// The sliders there, above the tiles, and a list in their place.
+const SLIDERS_H: f32 = 172.0;
+const LIST_H: f32 = 250.0;
 /// Slider updates go out at most this often while dragging (~30 Hz).
 const SEND_EVERY_MS: u64 = 33;
 const GAP: f32 = 8.0;
@@ -476,8 +482,8 @@ fn fade(c: Rgba, a: u8) -> Rgba {
     Rgba(c.0, c.1, c.2, a)
 }
 
-fn pages(n: usize) -> usize {
-    n.div_ceil(TILES_PER_PAGE).max(1)
+fn pages(n: usize, per_page: usize) -> usize {
+    n.div_ceil(per_page).max(1)
 }
 
 pub struct ControlsPanel {
@@ -491,6 +497,8 @@ pub struct ControlsPanel {
     apps_scroll: f32,
     over_left: bool,
     left_end_x: f32,
+    left_end_y: f32,
+    per_page: usize,
     page: usize,
     /// Where the pages are scrolled to while the wheel glides between them
     /// (DIP); none when the page is simply the one chosen.
@@ -514,6 +522,8 @@ impl ControlsPanel {
             apps_scroll: 0.0,
             over_left: false,
             left_end_x: 0.0,
+            left_end_y: f32::MAX,
+            per_page: TILES_PER_PAGE,
             page: 0,
             page_scroll: None,
             detail: None,
@@ -872,7 +882,8 @@ impl ControlsPanel {
 
     fn draw_tiles(&mut self, p: &mut Painter, r: RectF, st: &ControlsState, hits: &mut Vec<HitRegion>) {
         let all = present_first(tiles(st));
-        let n_pages = pages(all.len());
+        let per_page = self.per_page;
+        let n_pages = pages(all.len(), per_page);
         // The pages lie one under the other. The wheel glides between them;
         // the page lit in the dots is the one that is nearest.
         let grid = RectF { w: r.w - DOTS_W, ..r };
@@ -884,7 +895,7 @@ impl ControlsPanel {
         if n_pages > 1 && !list_scrolls {
             crate::ui::scroll::report_paged(grid, pos, n_pages as f32 * r.h, r.h);
         }
-        let cells = tile_cells(r);
+        let cells = tile_cells(r, per_page);
         let first_hit = hits.len();
         p.push_clip(grid);
         for k in 0..n_pages {
@@ -892,7 +903,7 @@ impl ControlsPanel {
             if dy.abs() >= r.h {
                 continue;
             }
-            for (t, cell) in all.iter().skip(k * TILES_PER_PAGE).take(TILES_PER_PAGE).zip(cells.iter()) {
+            for (t, cell) in all.iter().skip(k * per_page).take(per_page).zip(cells.iter()) {
                 draw_tile(p, RectF { y: cell.y + dy, ..*cell }, t, hits);
             }
         }
@@ -1028,15 +1039,16 @@ fn screen_name(s: crate::controls::display::Screen) -> String {
 
 /// The volume card as tall as what is on it, brightness under it with the
 /// rest (#36: its slider ran into its bottom edge).
-/// Where a page's six tiles go in `r`: three across, two down, centred top
-/// to bottom, each a button with its label under it.
-fn tile_cells(r: RectF) -> Vec<RectF> {
+/// Where a page's `n` tiles go in `r`: three across, centred top to bottom,
+/// each a button with its label under it.
+fn tile_cells(r: RectF, n: usize) -> Vec<RectF> {
+    let rows = n.div_ceil(TILES_ACROSS) as f32;
     let gw = r.w - DOTS_W;
     let w = (gw - 2.0 * GAP) / 3.0;
-    let btn = ((r.h - TILE_ROW_GAP) / 2.0 - LABEL_H).min(TILE_BTN_MAX_H);
+    let btn = ((r.h - (rows - 1.0) * TILE_ROW_GAP) / rows - LABEL_H).min(TILE_BTN_MAX_H);
     let h = btn + LABEL_H;
-    let top = r.y + (r.h - 2.0 * h - TILE_ROW_GAP) / 2.0;
-    (0..TILES_PER_PAGE)
+    let top = r.y + (r.h - rows * h - (rows - 1.0) * TILE_ROW_GAP) / 2.0;
+    (0..n)
         .map(|i| RectF { x: r.x + (i % 3) as f32 * (w + GAP), y: top + (i / 3) as f32 * (h + TILE_ROW_GAP), w, h })
         .collect()
 }
@@ -1149,10 +1161,19 @@ impl Panel for ControlsPanel {
         if let Some(kind) = self.detail {
             return self.draw_detail(p, area, kind, &st, hits);
         }
-        let left_w = (area.w * 0.42).floor();
-        self.left_end_x = area.x + left_w + GAP / 2.0;
-        let left = RectF { w: left_w, h: area.h - FOOT_H - GAP, ..area };
-        let right = RectF { x: area.x + left_w + GAP + 4.0, w: area.w - left_w - GAP - 4.0, ..area };
+        let stands = crate::layout::stands(area);
+        let left_w = if stands { area.w } else { (area.w * 0.42).floor() };
+        self.per_page = if stands { TILES_PER_TALL_PAGE } else { TILES_PER_PAGE };
+        let (left, right) = if stands {
+            // The sliders above the tiles.
+            let h = if self.apps_open || self.outputs_open { LIST_H } else { SLIDERS_H }.min(area.h * 0.5);
+            let y = area.y + h + GAP + 4.0;
+            (RectF { h, ..area }, RectF { y, h: area.y + area.h - FOOT_H - GAP - y, ..area })
+        } else {
+            (RectF { w: left_w, h: area.h - FOOT_H - GAP, ..area }, RectF { x: area.x + left_w + GAP + 4.0, w: area.w - left_w - GAP - 4.0, ..area })
+        };
+        self.left_end_x = left.x + left.w + GAP / 2.0;
+        self.left_end_y = if stands { left.y + left.h + GAP / 2.0 } else { f32::MAX };
         if self.apps_open {
             self.draw_apps(p, left, &st, hits);
         } else if self.outputs_open {
@@ -1246,8 +1267,8 @@ impl Panel for ControlsPanel {
         }
     }
 
-    fn on_hover(&mut self, x: f32, _y: f32) {
-        self.over_left = x <= self.left_end_x;
+    fn on_hover(&mut self, x: f32, y: f32) {
+        self.over_left = x <= self.left_end_x && y <= self.left_end_y;
     }
 
     fn smooth_wheel(&self) -> bool {
@@ -1280,7 +1301,7 @@ impl Panel for ControlsPanel {
             self.apps_scroll = (self.apps_scroll - step).max(0.0);
             return true;
         }
-        let n = self.state.as_ref().map_or(1, |st| pages(tiles(st).len()));
+        let n = self.state.as_ref().map_or(1, |st| pages(tiles(st).len(), self.per_page));
         let page = if delta < 0 { (self.page + 1).min(n - 1) } else { self.page.saturating_sub(1) };
         let changed = page != self.page;
         self.page = page;
@@ -1335,7 +1356,7 @@ mod tests {
     fn quick_tiles_stay_compact_however_tall_the_island_is() {
         // #57: short, wide buttons like Windows' quick settings, centred.
         let tall = super::RectF { x: 300.0, y: 40.0, w: 330.0, h: 260.0 };
-        let cells = super::tile_cells(tall);
+        let cells = super::tile_cells(tall, super::TILES_PER_PAGE);
         assert_eq!(cells.len(), super::TILES_PER_PAGE);
         for c in &cells {
             assert!(c.h - super::LABEL_H <= super::TILE_BTN_MAX_H, "button {} tall", c.h - super::LABEL_H);
@@ -1349,7 +1370,7 @@ mod tests {
     #[test]
     fn quick_tiles_shrink_to_fit_a_short_island() {
         let short = super::RectF { x: 0.0, y: 0.0, w: 300.0, h: 120.0 };
-        let cells = super::tile_cells(short);
+        let cells = super::tile_cells(short, super::TILES_PER_PAGE);
         assert!(cells.iter().all(|c| c.y >= 0.0 && c.y + c.h <= 120.0 + 0.01));
         assert!(cells[0].h - super::LABEL_H > 20.0, "still a button");
     }
@@ -1430,7 +1451,7 @@ mod tests {
                 TileId::Mic,
             ]
         );
-        assert_eq!(pages(t.len()), 2);
+        assert_eq!((pages(t.len(), TILES_PER_PAGE), pages(t.len(), TILES_PER_TALL_PAGE)), (2, 1));
     }
 
     #[test]

@@ -32,6 +32,9 @@ const CARD_GAP: f32 = 10.0;
 const CARD_R: f32 = 14.0;
 const FOOT_H: f32 = 26.0;
 const SEARCH_W: f32 = 150.0;
+/// On an island that stands: a card with words, and one with a picture.
+const LOW_CARD_H: f32 = 104.0;
+const PICTURE_H: f32 = 158.0;
 const THUMB_PX: u32 = 256;
 const MAX_THUMBS: usize = 24;
 const SAVE_EVERY_MS: u64 = 1000;
@@ -312,9 +315,12 @@ impl ClipPanel {
         }
     }
 
+    /// `r` has two rows on an island that stands: the kinds are in the second.
     fn draw_head(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
         let mut x = r.x;
+        let two = r.h > HEAD_H;
+        let (above, r) = (RectF { h: HEAD_H, ..r }, RectF { y: r.y + r.h - HEAD_H, h: HEAD_H, ..r });
         for (label, kind) in TABS {
             let label = tr(label);
             let on = self.tab == kind;
@@ -335,6 +341,7 @@ impl ClipPanel {
             x += w + 2.0;
         }
         // Right side: pause, clear, search.
+        let r = above;
         let right = r.x + r.w;
         let armed = clear_confirmed(self.clear_armed, tick_ms());
         let clear = if armed {
@@ -355,14 +362,15 @@ impl ClipPanel {
         let (g, c) = if self.paused { (GLYPH_RECORD, theme.accent) } else { (GLYPH_PAUSE, theme.subtext) };
         p.icon(g, pause, 12.0, c);
         hits.push(HitRegion { rect: pause, action: Action::Clip(ClipAction::TogglePause), drag: false });
-        let search = RectF { x: pause.x - 6.0 - SEARCH_W, y: r.y, w: SEARCH_W, h: r.h };
+        let search_w = if two { pause.x - 6.0 - r.x } else { SEARCH_W };
+        let search = RectF { x: pause.x - 6.0 - search_w, y: r.y, w: search_w, h: r.h };
         p.round_rect(search, r.h / 2.0, faint(theme.text, if self.search.active() { 0x24 } else { 0x14 }));
         p.icon(GLYPH_SEARCH, RectF { x: search.x + 6.0, w: 18.0, ..search }, 11.0, theme.subtext);
         let field = RectF { x: search.x + 26.0, w: search.w - 32.0, ..search };
         self.search.draw(p, field, tr("Search"), 12.0);
         hits.push(HitRegion { rect: search, action: Action::Clip(ClipAction::FocusSearch), drag: false });
         if self.paused {
-            let note = RectF { x: x + 6.0, w: search.x - x - 12.0, ..r };
+            let note = if two { RectF { x: x + 6.0, y: r.y + HEAD_H + 6.0, w: r.x + r.w - x - 6.0, ..r } } else { RectF { x: x + 6.0, w: search.x - x - 12.0, ..r } };
             p.text(tr("Paused"), note, &TextStyle { size: 11.0, weight: 600, color: theme.accent, ..TextStyle::default() });
         }
     }
@@ -438,6 +446,31 @@ impl ClipPanel {
         }
     }
 
+    /// The cards one below the other.
+    fn draw_column(&mut self, p: &mut Painter, strip: RectF, shown: &[ClipItem], hits: &mut Vec<HitRegion>) {
+        let tall = |i: &ClipItem| if i.kind == ClipKind::Image { PICTURE_H } else { LOW_CARD_H };
+        let all = shown.iter().map(|i| tall(i) + CARD_GAP).sum::<f32>() - CARD_GAP;
+        self.scroll = self.scroll.clamp(0.0, (all - strip.h).max(0.0));
+        crate::ui::scroll::report(strip, self.scroll, all, false, WHEEL_STEP);
+        let now = now_unix_ms();
+        let first = hits.len();
+        let mut y = strip.y - self.scroll;
+        p.push_clip(strip);
+        for it in shown {
+            let r = RectF { y, h: tall(it), ..strip };
+            y += r.h + CARD_GAP;
+            if r.y + r.h > strip.y && r.y < strip.y + strip.h {
+                self.draw_card(p, r, it, now, hits);
+            }
+        }
+        p.pop_clip();
+        // Clicked only where they show.
+        for h in &mut hits[first..] {
+            let (top, bottom) = (h.rect.y.max(strip.y), (h.rect.y + h.rect.h).min(strip.y + strip.h));
+            h.rect = RectF { y: top, h: (bottom - top).max(0.0), ..h.rect };
+        }
+    }
+
     fn draw_empty(&self, p: &mut Painter, r: RectF) {
         let theme = p.theme.clone();
         let mid = r.y + r.h / 2.0;
@@ -450,7 +483,7 @@ impl ClipPanel {
         let t = TextStyle { size: 14.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
         p.text(title, RectF { y: mid - 10.0, h: 20.0, ..r }, &t);
         let s = TextStyle { size: 12.0, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
-        p.text(sub, RectF { y: mid + 12.0, h: 18.0, ..r }, &s);
+        p.caption(sub, RectF { y: mid + 12.0, h: 18.0, ..r }, &s);
     }
 }
 
@@ -473,13 +506,17 @@ impl Panel for ClipPanel {
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
-        let head = RectF { h: HEAD_H, ..area };
+        let stands = crate::layout::stands(area);
+        let head = RectF { h: if stands { 2.0 * HEAD_H + 6.0 } else { HEAD_H }, ..area };
         self.draw_head(p, head, hits);
-        let strip = RectF { y: area.y + HEAD_H + 10.0, h: area.h - HEAD_H - 12.0, ..area };
+        let strip = RectF { y: area.y + head.h + 10.0, h: area.h - head.h - 12.0, ..area };
         let shown: Vec<ClipItem> = self.store.search(&self.search.text, self.tab).into_iter().cloned().collect();
         if shown.is_empty() {
             self.draw_empty(p, strip);
             return;
+        }
+        if stands {
+            return self.draw_column(p, strip, &shown, hits);
         }
         self.scroll = clamp_scroll(self.scroll, shown.len(), CARD_W, CARD_GAP, strip.w);
         crate::ui::scroll::report(strip, self.scroll, shown.len() as f32 * (CARD_W + CARD_GAP) - CARD_GAP, true, WHEEL_STEP);

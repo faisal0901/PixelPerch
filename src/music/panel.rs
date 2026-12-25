@@ -26,7 +26,7 @@ use crate::ui::painter::{Align, Painter, TextStyle};
 const ART: f32 = 88.0;
 const ART_RADIUS: f32 = 16.0;
 /// Decoded art size (px); big enough for the panel at 200 % scaling.
-const ART_DECODE_PX: u32 = 192;
+const ART_DECODE_PX: u32 = 384;
 const GLYPH_PLAY: char = '\u{E768}';
 const GLYPH_PAUSE: char = '\u{E769}';
 const GLYPH_PREV: char = '\u{E892}';
@@ -55,6 +55,13 @@ const PLAY_R: f32 = 23.0;
 const PLAY_LIGHT_R: f32 = PLAY_R + 5.0;
 /// Clear space between the titles and the first button.
 const TEXT_GAP: f32 = 16.0;
+/// At a side of the screen: the titles, the buttons and the volume, one below
+/// the other, and how large the cover above them gets.
+const TITLES_H: f32 = 76.0;
+const BUTTONS_H: f32 = 68.0;
+const VOLUME_H: f32 = 32.0;
+const COVER_MOST: f32 = 250.0;
+const COVER_LEAST: f32 = 90.0;
 const CHIP_H: f32 = 18.0;
 const CHIP_PAD: f32 = 7.0;
 /// The badge's bars while paused.
@@ -186,6 +193,20 @@ fn row_boxes(area: RectF, top: f32) -> (RectF, RectF, RectF) {
     let tx = art.x + ART + 18.0;
     let first_button = ctl.x + ctl.w - PREV_FROM_RIGHT - BUTTON_R;
     (art, RectF { x: tx, y: top, w: first_button - TEXT_GAP - tx, h: ART }, ctl)
+}
+
+/// The same one below the other, for an island that stands, with `rest` for what
+/// follows the buttons: art, titles, seek line's middle, buttons and volume.
+fn column_boxes(area: RectF, rest: f32) -> (RectF, RectF, f32, RectF, RectF) {
+    let fixed = 12.0 + TITLES_H + SEEK_GAP + 34.0 + BUTTONS_H + VOLUME_H + rest;
+    let side = (area.h - fixed).min(area.w - 10.0).clamp(COVER_LEAST, COVER_MOST).round();
+    let top = (area.y + (area.h - fixed - side) / 2.0).max(area.y).round();
+    let art = RectF { x: (area.x + (area.w - side) / 2.0).round(), y: top, w: side, h: side };
+    let text = RectF { x: area.x + 2.0, y: art.y + side + 12.0, w: area.w - 4.0, h: TITLES_H };
+    let seek = text.y + TITLES_H + 14.0;
+    // The play button is in the middle.
+    let ctl = RectF { x: area.x + area.w / 2.0 + PLAY_FROM_RIGHT - CONTROLS_W, y: seek + 34.0, w: CONTROLS_W, h: BUTTONS_H };
+    (art, text, seek, ctl, RectF { x: area.x + 14.0, y: ctl.y + BUTTONS_H, w: area.w - 28.0, h: VOLUME_H - 8.0 })
 }
 
 /// The three bars on the art's badge (heights, 0.25 to 1): moving with the
@@ -648,15 +669,22 @@ impl Panel for MusicPanel {
         let lyric = self.lyric_pair(&s, pos);
         let note = lyric_note(self.lyrics_on, self.lines_for(&key));
         self.shown_pos = Some((key, pos));
-        let block = ART + SEEK_GAP + 26.0 + if lyric.is_some() || note.is_some() { LYRIC_H } else { 0.0 };
+        let words_h = if lyric.is_some() || note.is_some() { LYRIC_H } else { 0.0 };
+        let stands = crate::layout::stands(area);
+        let block = ART + SEEK_GAP + 26.0 + words_h;
         let top = (area.y + (area.h - block) / 2.0).max(area.y).round();
-        let (art, text, ctl) = row_boxes(area, top);
+        let (art, text, seek_y, ctl, volume) = if stands {
+            column_boxes(area, words_h)
+        } else {
+            let (art, text, ctl) = row_boxes(area, top);
+            (art, text, art.y + ART + SEEK_GAP, ctl, ctl)
+        };
         let phase = s.playing.then(|| wave_phase(now));
         self.draw_art(p, art, accent, phase);
         draw_titles(p, text, &s, accent, s.playing, hits);
         let glow = self.pressed.and_then(|(a, at)| press_glow(now.saturating_sub(at)).map(|k| (a, k)));
         draw_controls(p, ctl, s.playing, accent, glow, hits);
-        self.draw_volume(p, ctl, accent, hits);
+        self.draw_volume(p, volume, accent, hits);
 
         let duration = s.duration_ms;
         let frac = match (self.drag, duration) {
@@ -664,7 +692,6 @@ impl Panel for MusicPanel {
             (None, 0) => 0.0,
             (None, d) => pos as f32 / d as f32,
         };
-        let seek_y = art.y + ART + SEEK_GAP;
         draw_seek(p, RectF { x: area.x, y: seek_y, w: area.w, h: 0.0 }, frac, phase, accent);
         if duration > 0 && !s.no_seek {
             hits.push(HitRegion {
@@ -689,14 +716,14 @@ impl Panel for MusicPanel {
         }
 
         if let Some((cur, next)) = lyric {
-            let y = times.y + 24.0;
+            let y = if stands { volume.y + volume.h + 8.0 } else { times.y + 24.0 };
             let st = TextStyle { size: 14.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
             p.text(&cur, RectF { x: area.x, y, w: area.w, h: 20.0 }, &st);
             let nx = TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st };
             p.text(&next, RectF { x: area.x, y: y + 20.0, w: area.w, h: 18.0 }, &nx);
         } else if let Some(n) = note {
             let st = TextStyle { size: 12.0, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
-            p.text(tr(n), RectF { x: area.x, y: times.y + 32.0, w: area.w, h: 18.0 }, &st);
+            p.text(tr(n), RectF { x: area.x, y: if stands { volume.y + volume.h + 14.0 } else { times.y + 32.0 }, w: area.w, h: 18.0 }, &st);
         }
     }
 

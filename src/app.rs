@@ -22,12 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Result, w};
 
 use crate::i18n::{tr, trf};
-use crate::config::{self, ClockDate, Config, ConfigHolder, Dodge, FollowMode};
+use crate::config::{self, ClockDate, Config, ConfigHolder, Dodge, FollowMode, IslandSide};
 use crate::events::{
     AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_EVENT, WM_APP_FOREGROUND, WM_APP_FRAME, WM_APP_GPU_LOST, WM_APP_PICKER, WM_APP_PREVIEW, WM_APP_QUIT, WM_APP_SHOW, WM_APP_TRAY,
 };
 use crate::ui::painter::mirror_x;
-use crate::layout::{RectF, RectI, SizeClass, corner_radius, frame_rect, island_rect, island_size_dip};
+use crate::layout::{RectF, RectI, SizeClass, body_dip, corner_radius, frame_rect, island_rect, island_size_dip, nearest_edge};
 use crate::log;
 use crate::monitors::{self, MonitorInfo};
 
@@ -38,15 +38,17 @@ use crate::popups::volume_keys::{self, VolumeKeys};
 use crate::setup::identity::Outcome;
 use crate::popups::{self as popup, PopupKind, PopupQueue};
 use crate::preview::{Preview, Signal};
-use crate::presence::{HoverDwell, Presence, ToggleDecision, catch_zone, closed_click_through, hover_zone, opens_on_hover, presence, rest_size, toggle_action, unseen};
+use crate::presence::{HoverDwell, Presence, ToggleDecision, catch_beside, catch_zone, closed_click_through, hover_zone, opens_on_hover, presence, rest_size, toggle_action, unseen};
 use crate::render::device::RenderDevice;
-use crate::render::island::IslandVisual;
+use crate::render::island::{Cut, IslandVisual};
+use crate::render::shoulder::Edge;
 use crate::search::panel::SearchAction;
 use crate::taskbar::{self, clock};
 use crate::tools::{self, News, capture, picker::{self, Picked, Picker}};
 use crate::ui::hit::{Action, HitRegion, drag_action, drag_out, hit_test};
 use crate::ui::painter::{Align, Painter, TextCache, TextStyle, draw_on};
-use crate::ui::tabs::{TAB_ROW_HEIGHT, TabSlide, TabWheel, draw_tabs, draw_update, step_tab};
+use crate::ui::stand;
+use crate::ui::tabs::{RAIL_W, TAB_ROW_HEIGHT, TabSlide, TabWheel, draw_rail, draw_tabs, draw_update, step_tab};
 use crate::ui::touch::{self, Lift, TouchDrag};
 use crate::update::{self, Finished, Status};
 use crate::window::tray::{Tray, TrayCommand};
@@ -65,6 +67,11 @@ const TIMER_TICK: usize = 4;
 /// can finish writing (reading at once makes its write fail).
 const TIMER_CLIP: usize = 5;
 const CLIP_SETTLE_MS: u32 = 150;
+/// The pointer on its way to a scroll bar passes an island at the side of the
+/// screen: it has to rest there a little longer.
+const SIDE_DWELL_MS: u32 = 200;
+/// Close to the middle of an edge a carried island goes to the middle (DIP).
+const PULL_DIP: f32 = 45.0;
 /// A question stays so long after the pointer was last on it.
 const ASK_HOLD_MS: u64 = 3000;
 /// Windows' volume popup can come a little after ours.
@@ -205,6 +212,13 @@ pub struct App {
     recheck_looks: u32,
     /// A tab pressed in the top row: which, where, and whether it has moved.
     tab_drag: Option<(PanelId, f32, bool)>,
+    /// The island is taken hold of, and perhaps carried.
+    carry: Option<Carry>,
+    #[cfg(test)]
+    pretend: Option<POINT>,
+    /// The window covers the screen, while the island is carried and until it
+    /// has settled at its new place.
+    wide: bool,
     /// Something that can be dragged out is pressed (DIP point): moving
     /// 6 DIP does this.
     press: Option<(f32, f32, Action)>,
@@ -263,7 +277,11 @@ fn needs_redraw(size: SizeClass, changed: bool, before: Option<crate::config::Rg
 
 fn shape_of(island: &crate::config::IslandCfg, size: SizeClass, scale: f32) -> (f32, Option<crate::render::shoulder::Edge>, f32) {
     let hang = island.shape == crate::config::Shape::Hanging || size == SizeClass::Slim;
-    let edge = hang.then_some(crate::render::shoulder::Edge::Top);
+    let edge = hang.then_some(match island.side {
+        IslandSide::Top => Edge::Top,
+        IslandSide::Left => Edge::Left,
+        IslandSide::Right => Edge::Right,
+    });
     (corner_radius(island, size, scale), edge, crate::layout::shoulder_dip(island, size) * scale)
 }
 
@@ -272,6 +290,15 @@ fn shape_of(island: &crate::config::IslandCfg, size: SizeClass, scale: f32) -> (
 /// out, Windows' taskbar) would cover it, but never over a game (#37).
 fn comes_to_front(size: SizeClass, game_holds_screen: bool) -> bool {
     !game_holds_screen && (size == SizeClass::Expanded || size.is_popup())
+}
+
+/// The button is down on the island's handle, or on the closed island.
+#[derive(Clone, Copy)]
+struct Carry {
+    /// Where on the screen (px).
+    from: POINT,
+    /// It has gone far enough to be more than a shaky click.
+    lifted: bool,
 }
 
 /// What fills the closed island between the cover and the bars while
@@ -552,6 +579,10 @@ impl App {
             dragging: None,
             recheck_looks: 0,
             tab_drag: None,
+            carry: None,
+            #[cfg(test)]
+            pretend: None,
+            wide: false,
             press: None,
             tab_wheel: TabWheel::default(),
             tab_slide: TabSlide::default(),
@@ -997,10 +1028,21 @@ impl App {
 
     /// The content surface is always expanded-size; the island clip reveals part of it.
     fn resize_content(&mut self) -> Result<()> {
+        self.look_at_room();
         let (w, h) = island_size_dip(&self.cfg.current.island, SizeClass::Expanded);
         let s = self.monitor.scale;
-        self.visual.split_content((TAB_ROW_HEIGHT * s).round())?;
+        self.visual.split_content(match self.cfg.current.island.side {
+            IslandSide::Top => Cut::Top((TAB_ROW_HEIGHT * s).round()),
+            // The tabs are beside the edge of the screen.
+            IslandSide::Left => Cut::Left((RAIL_W * s).round()),
+            IslandSide::Right => Cut::Right((RAIL_W * s).round()),
+        })?;
         self.visual.resize_content(&self.dev, (w * s).ceil(), (h * s).ceil())
+    }
+
+    /// How high the screen is: the open island at a side is no higher.
+    fn look_at_room(&mut self) {
+        self.cfg.current.island.room = self.island_area().height() as f32 / self.monitor.scale;
     }
 
     /// Moves/resizes the island to `size` on the current monitor.
@@ -1009,6 +1051,7 @@ impl App {
     /// the island springs to its new size and place inside it. The window
     /// moves only for another monitor or island settings.
     pub fn place(&mut self, size: SizeClass, animate: bool) -> Result<()> {
+        self.look_at_room();
         let island = &self.cfg.current.island;
         let scale = self.monitor.scale;
         let area = self.island_area();
@@ -1016,7 +1059,7 @@ impl App {
         let (radius, hang, shoulder) = shape_of(island, size, scale);
         let seen = !unseen(size, self.is_live(), island.idle);
         let tsize = Vector2 { x: target.width() as f32, y: target.height() as f32 };
-        let frame = frame_rect(area, scale, island);
+        let frame = if self.wide { self.wide_frame() } else { frame_rect(area, scale, island) };
         let moved = self.window_rect != frame;
         if moved {
             self.move_window(frame)?;
@@ -1046,13 +1089,20 @@ impl App {
     fn island_area(&self) -> RectI {
         let screen = self.monitor.rect;
         let clear = (BAR_CLEAR_DIP * self.monitor.scale).round() as i32;
-        crate::layout::island_space(screen, crate::monitors::work_area(screen), clear, self.cfg.current.island.reserve)
+        let island = &self.cfg.current.island;
+        crate::layout::island_space(screen, crate::monitors::work_area(screen), clear, island.reserve && island.side == IslandSide::Top, island.side)
+    }
+
+    /// All of the screen but a line: a window over all of it counts as a
+    /// fullscreen app.
+    fn wide_frame(&self) -> RectI {
+        RectI { bottom: self.monitor.rect.bottom - 1, ..self.monitor.rect }
     }
 
     /// Has Windows keep the strip above the closed island free, or stop (#28).
     fn keep_room(&mut self) {
         let island = &self.cfg.current.island;
-        let want = island.reserve.then(|| crate::layout::reserved_strip(self.monitor.rect, self.monitor.scale, island));
+        let want = (island.reserve && island.side == IslandSide::Top).then(|| crate::layout::reserved_strip(self.monitor.rect, self.monitor.scale, island));
         self.reserved = taskbar::appbar::apply(self.hwnd(), taskbar::geometry::Side::Top, self.reserved, want);
         if want.is_some() && self.reserved.is_none() {
             log::debug("island: Windows wouldn't keep room for it");
@@ -1061,6 +1111,9 @@ impl App {
 
     /// A bar came, went or moved: the island goes below it, or back up.
     fn follow_work_area(&mut self) {
+        if self.wide {
+            return;
+        }
         let frame = frame_rect(self.island_area(), self.monitor.scale, &self.cfg.current.island);
         if frame != self.window_rect
             && let Err(e) = self.place(self.size, false)
@@ -1091,16 +1144,16 @@ impl App {
     /// The window has room for the open island. Only the pill should catch clicks when closed.
     fn sync_closed_input(&mut self, allow_region: bool) {
         let hwnd = self.hwnd();
-        let through = if self.size == SizeClass::Expanded {
+        let through = if self.size == SizeClass::Expanded || self.carry.is_some() {
             false
         } else if !allow_region {
             true
         } else if self.size.is_popup() {
             self.popups.question().is_none() && app_of_popup(self.popups.current(Self::now_ms())).is_none()
         } else {
-            closed_click_through(self.cfg.current.island.open_on, false, self.idle_hidden())
+            closed_click_through(self.cfg.current.island.open_on, self.size == SizeClass::Slim, self.idle_hidden())
         };
-        let region = (!through && self.size != SizeClass::Expanded).then(|| island_region(self.target_rect, self.window_rect));
+        let region = (!through && self.carry.is_none() && (self.wide || self.size != SizeClass::Expanded)).then(|| island_region(self.target_rect, self.window_rect));
         overlay::set_click_through(hwnd, through);
         overlay::set_region(hwnd, region);
     }
@@ -1111,7 +1164,15 @@ impl App {
         if self.shape_animations != 0 {
             return;
         }
+        if self.carry.is_some_and(|c| c.lifted) {
+            return;
+        }
         self.shrinking = false;
+        if std::mem::take(&mut self.wide)
+            && let Err(e) = self.place(self.size, false)
+        {
+            log::debug(&format!("place after carrying failed: {e}"));
+        }
         self.sync_closed_input(true);
         if let Err(e) = self.visual.settle_content() {
             log::debug(&format!("content settle failed: {e}"));
@@ -1126,10 +1187,12 @@ impl App {
     /// Redraws the content surface for the current state.
     fn redraw(&mut self) {
         let theme = self.cfg.current.active_theme().clone();
-        let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
-        // Draw inside the body: a hanging notch's shoulders take the outer columns.
-        let sh = crate::layout::shoulder_dip(&self.cfg.current.island, self.size);
-        let full = RectF { x: sh, y: 0.0, w: cw - 2.0 * sh, h: ch };
+        let (cw, _) = island_size_dip(&self.cfg.current.island, self.size);
+        // Draw inside the body: a hanging notch's shoulders take its ends.
+        let full = body_dip(&self.cfg.current.island, self.size);
+        let side = self.cfg.current.island.side;
+        let lifted = self.carry.is_some_and(|c| c.lifted);
+        let rail_left = self.rail_left();
         let size = self.size;
         let active = self.active;
         let marker = self.tab_slide.frame(Self::now_ms());
@@ -1146,14 +1209,20 @@ impl App {
         let mut hits = Vec::new();
         let mut shapes = Vec::new();
         let res = draw_on(self.visual.content_surface(), &self.dev.dwrite, &self.text, &theme, self.monitor.scale, |p| {
+            if lifted {
+                return stand::draw_lifted(p, live.as_ref(), &clock::clock_text().0);
+            }
             if crate::i18n::rtl() {
                 p.mirror(cw);
             }
             match size {
                 SizeClass::Expanded => {
                     p.keep_shapes();
-                    let area = draw_tabs(p, full, &order, order[active], marker, &mut hits);
-                    if matches!(update::status(), Status::Ready(_)) {
+                    let area = match side {
+                        IslandSide::Top => draw_tabs(p, full, &order, order[active], marker, &mut hits),
+                        _ => draw_rail(p, full, rail_left, &order, order[active], marker, &mut hits),
+                    };
+                    if side == IslandSide::Top && matches!(update::status(), Status::Ready(_)) {
                         draw_update(p, full, order.len(), &mut hits);
                     }
                     panels[active].draw(p, area, &mut hits);
@@ -1162,12 +1231,18 @@ impl App {
                 SizeClass::Slim => {
                     // No room for art here: the line may glow in the music's colour.
                     if let Some(c) = glow {
-                        p.round_rect(full, full.h / 2.0, c);
+                        p.round_rect(full, full.h.min(full.w) / 2.0, c);
                     }
                 }
                 SizeClass::Idle => {
                     let dot = panels.iter().find_map(|p| p.strip_indicator());
-                    draw_idle(p, full, &theme, date, dot, panels.iter().find_map(|p| p.countdown()), clock_scale);
+                    let countdown = panels.iter().find_map(|p| p.countdown());
+                    if side != IslandSide::Top {
+                        // The time, or what is left of a timer: minutes over seconds.
+                        let time = countdown.clone().unwrap_or_else(|| clock::clock_text().0);
+                        return stand::draw_clock(p, full, &time, countdown.is_some(), dot, clock_scale);
+                    }
+                    draw_idle(p, full, &theme, date, dot, countdown, clock_scale);
                 }
                 SizeClass::Level | SizeClass::Popup | SizeClass::Ask if popup_kind.is_some() => match &popup_kind {
                     Some(PopupKind::Ask(q)) => {
@@ -1179,7 +1254,9 @@ impl App {
                     None => {}
                 },
                 SizeClass::Collapsed | SizeClass::Music if live.is_some() => {
-                    if let Some(l) = &live {
+                    if let Some(l) = live.as_ref().filter(|_| side != IslandSide::Top) {
+                        stand::draw_live(p, full, l);
+                    } else if let Some(l) = &live {
                         let r = RectF { x: full.x + LIVE_PAD, y: (full.h - LIVE_ART) / 2.0, w: LIVE_ART, h: LIVE_ART };
                         match &l.art {
                             Some(bmp) => p.image(bmp, r, 7.0),
@@ -1205,6 +1282,9 @@ impl App {
                 SizeClass::Level | SizeClass::Popup | SizeClass::Ask => {}
                 SizeClass::Collapsed | SizeClass::Music => {
                     let indicators: Vec<_> = panels.iter().filter_map(|p| p.strip_indicator()).collect();
+                    if side != IslandSide::Top {
+                        return stand::draw_marks(p, full, &indicators);
+                    }
                     let widths: Vec<f32> = indicators.iter().map(|i| indicator_width(p, i, 16.0).max(16.0)).collect();
                     let mut x = full.x + full.w - 14.0 - widths.iter().sum::<f32>();
                     for (ind, w) in indicators.iter().zip(widths) {
@@ -1387,7 +1467,7 @@ impl App {
     /// Equaliser bars on the closed pill while something plays.
     fn update_bars(&mut self) {
         let live = crate::panels::live_of(&self.panels);
-        let show = matches!(self.size, SizeClass::Collapsed | SizeClass::Music) && allows_island_action(self.paused, self.presence);
+        let show = matches!(self.size, SizeClass::Collapsed | SizeClass::Music) && allows_island_action(self.paused, self.presence) && !self.carry.is_some_and(|c| c.lifted);
         // An agent's logo turns where a cover would be, in place of the bars.
         let brand = live.as_ref().filter(|_| show).and_then(|l| l.detail.as_ref()).and_then(|d| d.brand);
         let at_work = show && live.as_ref().is_some_and(|l| l.detail.is_some());
@@ -1395,11 +1475,16 @@ impl App {
         let place = match (show && !at_work, live) {
             (true, Some(l)) => {
                 let (w, h) = island_size_dip(&self.cfg.current.island, self.size);
-                let sh = crate::layout::shoulder_dip(&self.cfg.current.island, self.size);
+                let body = body_dip(&self.cfg.current.island, self.size);
                 let s = self.monitor.scale;
-                let x = w - sh - LIVE_PAD - 4.0 - LIVE_BARS_W;
+                let x = body.x + body.w - LIVE_PAD - 4.0 - LIVE_BARS_W;
                 let x = if crate::i18n::rtl() { w - x - LIVE_BARS_W } else { x };
-                Some((x * s, (h - LIVE_BARS_H) / 2.0 * s, LIVE_BARS_H * s, s, l.color))
+                let (x, y) = match self.cfg.current.island.side {
+                    IslandSide::Top => (x, (h - LIVE_BARS_H) / 2.0),
+                    // Below the cover.
+                    _ => ((w - LIVE_BARS_W) / 2.0, stand::signs(body, stand::SIGN).1 - LIVE_BARS_H / 2.0),
+                };
+                Some((x * s, y * s, LIVE_BARS_H * s, s, l.color))
             }
             _ => None,
         };
@@ -1409,12 +1494,20 @@ impl App {
     }
 
     fn update_spinner(&mut self, brand: Option<crate::ui::brand::Brand>) {
-        const SIDE: f32 = 18.0;
+        const SIDE: f32 = stand::LOGO;
         let (w, h) = island_size_dip(&self.cfg.current.island, self.size);
         let s = self.monitor.scale;
-        let x = crate::layout::shoulder_dip(&self.cfg.current.island, self.size) + LIVE_PAD + (LIVE_ART - SIDE) / 2.0;
+        let body = body_dip(&self.cfg.current.island, self.size);
+        let x = body.x + LIVE_PAD + (LIVE_ART - SIDE) / 2.0;
         let x = if crate::i18n::rtl() { w - x - SIDE } else { x };
-        let place = brand.map(|b| ((x * s).round(), ((h - SIDE) / 2.0 * s).round(), (SIDE * s).round(), b as u32));
+        let (x, y) = match self.cfg.current.island.side {
+            IslandSide::Top => (x, (h - SIDE) / 2.0),
+            _ => {
+                let at = stand::signs(body, SIDE).0;
+                (at.x, at.y)
+            }
+        };
+        let place = brand.map(|b| ((x * s).round(), (y * s).round(), (SIDE * s).round(), b as u32));
         let theme = self.cfg.current.active_theme().clone();
         let (dev, text) = (&self.dev, &self.text);
         let done = self.visual.set_spinner(dev, place, crate::ui::hover::animations_on(), |surface| {
@@ -1590,13 +1683,147 @@ impl App {
             self.tab_slide.start(self.active, idx, Self::now_ms());
         }
         // From the side its tab is on.
-        let from = if (idx > self.active) == crate::i18n::rtl() { -1.0 } else { 1.0 };
+        let turned = crate::i18n::rtl() && self.cfg.current.island.side == IslandSide::Top;
+        let from = if (idx > self.active) == turned { -1.0 } else { 1.0 };
         self.active = idx;
         self.with_active(|p, ctx| p.on_open(ctx));
         self.redraw();
         if self.size == SizeClass::Expanded && crate::ui::hover::animations_on() {
             let _ = self.visual.enter(from, self.monitor.scale);
         }
+    }
+
+    /// The tabs' column is at the left of what is drawn. (Mirrored, that is the
+    /// right of the screen.)
+    fn rail_left(&self) -> bool {
+        (self.cfg.current.island.side == IslandSide::Left) != crate::i18n::rtl()
+    }
+
+    /// Whether a point of the open island is on its tabs.
+    fn over_tabs(&self, x: f32, y: f32) -> bool {
+        let island = &self.cfg.current.island;
+        match island.side {
+            IslandSide::Top => y < TAB_ROW_HEIGHT,
+            _ if self.rail_left() => x < RAIL_W,
+            _ => x >= island_size_dip(island, SizeClass::Expanded).0 - RAIL_W,
+        }
+    }
+
+    /// The way the tabs stand: of a point, how far along them it is.
+    fn along_tabs(&self, x: f32, y: f32) -> f32 {
+        if self.cfg.current.island.side == IslandSide::Top { x } else { y }
+    }
+
+    /// Where the pointer is on the screen; in a test, where it would be.
+    fn pointer(&self) -> Option<POINT> {
+        #[cfg(test)]
+        if self.pretend.is_some() {
+            return self.pretend;
+        }
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.is_ok().then_some(at)
+    }
+
+    /// Takes hold of the island, to carry it or for a click.
+    fn take_hold(&mut self) {
+        let Some(from) = self.pointer() else { return };
+        self.carry = Some(Carry { from, lifted: false });
+        self.press = None;
+        self.touch = None;
+        unsafe {
+            SetCapture(self.hwnd());
+        }
+    }
+
+    /// The island goes with the pointer, and a mark shows where it would stay.
+    fn carry_on(&mut self) {
+        let (Some(mut c), Some(at)) = (self.carry, self.pointer()) else { return };
+        let s = self.monitor.scale;
+        if !c.lifted {
+            if ((at.x - c.from.x) as f32).hypot((at.y - c.from.y) as f32) < DRAG_START_DIP * s {
+                return;
+            }
+            // Closing the island lets go of the mouse.
+            self.collapse();
+            unsafe {
+                SetCapture(self.hwnd());
+            }
+            c.lifted = true;
+            self.carry = Some(c);
+            self.wide = true;
+            let _ = self.visual.set_bars(None);
+            self.update_bars();
+            if let Err(e) = self.move_window(self.wide_frame()) {
+                log::debug(&format!("carrying failed: {e}"));
+            }
+            self.come_to_front();
+            self.sync_closed_input(true);
+        }
+        let screen = self.monitor.rect;
+        let (x, y) = (at.x.clamp(screen.left, screen.right), at.y.clamp(screen.top, screen.bottom));
+        let (w, h) = ((stand::LIFTED.0 * s).round(), (stand::LIFTED.1 * s).round());
+        let offset = Vector2 { x: (x - screen.left) as f32 - (w / 2.0).round(), y: (y - screen.top) as f32 - (h / 2.0).round() };
+        let _ = self.visual.set_shape(Vector2 { x: w, y: h }, offset, h / 2.0, None, 0.0, false);
+        let _ = self.visual.set_content_opacity(1.0);
+        let (island, area) = self.island_dropped(x, y);
+        let to = island_rect(area, s, &island, self.size);
+        let rect = RectF { x: (to.left - screen.left) as f32, y: (to.top - screen.top) as f32, w: to.width() as f32, h: to.height() as f32 };
+        let a = self.cfg.current.active_theme().accent;
+        let _ = self.visual.set_ghost(Some(rect), corner_radius(&island, self.size, s), config::Rgba(a.0, a.1, a.2, 0x99));
+        self.redraw();
+    }
+
+    /// The settings for an island let go of at a point of the screen, and the
+    /// room it then has.
+    fn island_dropped(&self, x: i32, y: i32) -> (config::IslandCfg, RectI) {
+        let s = self.monitor.scale;
+        let mut island = self.cfg.current.island.clone();
+        (island.side, island.along) = nearest_edge(self.monitor.rect, x, y, (PULL_DIP * s) as i32);
+        let clear = (BAR_CLEAR_DIP * s).round() as i32;
+        let screen = self.monitor.rect;
+        let area = crate::layout::island_space(screen, crate::monitors::work_area(screen), clear, island.reserve && island.side == IslandSide::Top, island.side);
+        island.room = area.height() as f32 / s;
+        (island, area)
+    }
+
+    /// Lets go of the island; whether it had been carried.
+    fn let_go(&mut self) -> bool {
+        let Some(c) = self.carry.take() else { return false };
+        if !c.lifted {
+            return false;
+        }
+        let at = self.pointer().unwrap_or(c.from);
+        let (island, _) = self.island_dropped(at.x, at.y);
+        self.settle_at(island.side, island.along);
+        let (side, along) = (format!("\"{}\"", island.side.name()), format!("{:.1}", island.along));
+        match crate::settings::edit::save_keys("island", &[("side", &side), ("along", &along)]) {
+            Ok(_) => {
+                // It is there already: no need to put everything in place anew.
+                self.config_text = read_config_text();
+                crate::settings::window::reread();
+            }
+            Err(e) => log::debug(&e.to_string()),
+        }
+        true
+    }
+
+    /// The closed island springs to its place at another edge.
+    fn settle_at(&mut self, side: IslandSide, along: f32) {
+        (self.cfg.current.island.side, self.cfg.current.island.along) = (side, along);
+        let _ = self.visual.set_ghost(None, 0.0, config::Rgba(0, 0, 0, 0));
+        let _ = self.visual.set_content_opacity(0.0);
+        if let Err(e) = self.resize_content() {
+            log::debug(&format!("content for another edge failed: {e}"));
+        }
+        // The pointer is still there: it has to leave before the island opens.
+        self.dwell.block_until_leave();
+        let size = self.rest_size();
+        self.visual.snap_content_next_shape();
+        if let Err(e) = self.place(size, true) {
+            log::debug(&format!("place at another edge failed: {e}"));
+        }
+        self.shrinking = true;
+        self.redraw();
     }
 
     /// Moves the pressed tab to the place under the pointer.
@@ -1613,7 +1840,7 @@ impl App {
             self.select_tab(id);
         }
         let under = self.hits.iter().find_map(|h| match h.action {
-            Action::SelectTab(t) if x >= h.rect.x && x < h.rect.x + h.rect.w => Some(t),
+            Action::SelectTab(t) if (self.along_tabs(h.rect.x, h.rect.y)..self.along_tabs(h.rect.x + h.rect.w, h.rect.y + h.rect.h)).contains(&x) => Some(t),
             _ => None,
         });
         let at = |t| self.panels.iter().position(|p| p.id() == t);
@@ -2065,10 +2292,13 @@ impl App {
             // the fullscreen app is still there.
             self.follow_cursor();
             let band = (HIDDEN_RECHECK_BAND_DIP * self.monitor.scale).round() as i32;
-            if self.presence.blocks_island()
-                && self.monitor.rect.contains(pt.x, pt.y)
-                && pt.y <= self.monitor.rect.top + band
-            {
+            let screen = self.monitor.rect;
+            let near = match self.cfg.current.island.side {
+                IslandSide::Top => pt.y - screen.top,
+                IslandSide::Left => pt.x - screen.left,
+                IslandSide::Right => screen.right - pt.x,
+            };
+            if self.presence.blocks_island() && screen.contains(pt.x, pt.y) && near <= band {
                 foreground::refresh_hook();
                 self.on_foreground();
             }
@@ -2076,12 +2306,13 @@ impl App {
                 return;
             }
         }
-        if self.dragging.is_some() || self.bar_drag.is_some() || self.tab_drag.is_some() || self.pressed_in || self.picker.is_some() {
+        if self.dragging.is_some() || self.bar_drag.is_some() || self.tab_drag.is_some() || self.carry.is_some() || self.pressed_in || self.picker.is_some() {
             return;
         }
         let inside = self.hot_zone().contains(pt.x, pt.y);
         let now = unsafe { GetTickCount64() };
-        let delay = self.cfg.current.island.hover_delay_ms;
+        let island = &self.cfg.current.island;
+        let delay = island.hover_delay_ms + if island.side == IslandSide::Top || self.size == SizeClass::Expanded { 0 } else { SIDE_DWELL_MS };
         if self.size == SizeClass::Expanded {
             self.dwell.update(inside, now, delay);
             if inside {
@@ -2248,17 +2479,30 @@ impl App {
 
     /// The area that counts as "on the island" right now.
     fn hot_zone(&self) -> RectI {
+        let side = self.cfg.current.island.side;
+        let px = |d: f32| (d * self.monitor.scale).round() as i32;
         if self.size == SizeClass::Expanded {
-            hover_zone(self.target_rect, self.area.top)
+            hover_zone(self.target_rect, self.area, side)
+        } else if side != IslandSide::Top {
+            catch_beside(self.target_rect, self.area, self.monitor.rect, side, px(BAR_CATCH_DIP))
         } else {
-            let px = |d: f32| (d * self.monitor.scale).round() as i32;
             catch_zone(self.target_rect, self.area.top, self.monitor.rect.top, px(BAR_CLEAR_DIP), px(BAR_CATCH_DIP))
         }
     }
 
+    /// Whether a press here takes hold of the island: on its handle, or on the
+    /// closed island.
+    fn on_handle(&self, lparam: LPARAM) -> bool {
+        let (x, y) = self.dip_from_lparam(lparam);
+        match self.size {
+            SizeClass::Expanded => hit_test(&self.hits, x, y).is_some_and(|h| h.action == Action::Grip),
+            size if size.is_popup() => false,
+            _ => !self.idle_hidden() && !self.shrinking && self.presence != Presence::FullscreenClock,
+        }
+    }
+
     fn cursor_inside(&self) -> bool {
-        let mut pt = POINT::default();
-        unsafe { GetCursorPos(&mut pt).is_ok() && self.hot_zone().contains(pt.x, pt.y) }
+        self.pointer().is_some_and(|pt| self.hot_zone().contains(pt.x, pt.y))
     }
 
     /// Returns `Some` when the message was fully handled.
@@ -2335,6 +2579,25 @@ impl App {
                 taskbar::on_foreground();
                 Some(LRESULT(0))
             }
+            WM_MOUSEMOVE if self.carry.is_some() => {
+                self.carry_on();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if self.carry.is_some() => {
+                let carried = self.let_go();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                // A click on the closed island opens it at once.
+                if !carried && self.size != SizeClass::Expanded && !self.idle_hidden() && !self.shrinking {
+                    self.open_from_closed();
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN if self.on_handle(lparam) => {
+                self.take_hold();
+                Some(LRESULT(0))
+            }
             WM_LBUTTONDOWN if self.size == SizeClass::Expanded && self.grab_bar(lparam) => Some(LRESULT(0)),
             WM_MOUSEMOVE if self.bar_drag.is_some() => {
                 let (x, y) = self.dip_from_lparam(lparam);
@@ -2354,9 +2617,9 @@ impl App {
             WM_LBUTTONDOWN => {
                 let (x, y) = self.dip_from_lparam(lparam);
                 // A mouse may drag a tab; a finger swipes between them.
-                if self.size == SizeClass::Expanded && y < TAB_ROW_HEIGHT && !touch::from_finger() {
+                if self.size == SizeClass::Expanded && self.over_tabs(x, y) && !touch::from_finger() {
                     if let Some(Action::SelectTab(id)) = hit_test(&self.hits, x, y).map(|h| h.action.clone()) {
-                        self.tab_drag = Some((id, x, false));
+                        self.tab_drag = Some((id, self.along_tabs(x, y), false));
                         self.press = None;
                         self.touch = None;
                         unsafe {
@@ -2384,7 +2647,7 @@ impl App {
                 // A finger may swipe or scroll: it doesn't drag items out.
                 if self.size == SizeClass::Expanded && self.dragging.is_none() && !self.pressed_in && touch::from_finger() {
                     self.press = None;
-                    self.touch = Some(TouchDrag::new(x, y, y < TAB_ROW_HEIGHT));
+                    self.touch = Some(TouchDrag::new(x, y, self.over_tabs(x, y)));
                     unsafe {
                         SetCapture(self.hwnd());
                     }
@@ -2586,7 +2849,7 @@ impl App {
                 let s = self.monitor.scale;
                 let (x, y) = ((sx - self.target_rect.left) as f32 / s, (sy - self.target_rect.top) as f32 / s);
                 // Over the tabs it goes from tab to tab: down is the next one.
-                if y < TAB_ROW_HEIGHT {
+                if self.over_tabs(x, y) {
                     self.turn_tabs(-delta);
                     return Some(LRESULT(0));
                 }
@@ -2619,7 +2882,7 @@ impl App {
                 }
                 let (x, y) = self.dip_from_lparam(lparam);
                 let notches = self.touch.as_mut().map_or(0, |t| t.move_to(x, y));
-                if notches != 0 && y >= TAB_ROW_HEIGHT {
+                if notches != 0 && !self.over_tabs(x, y) {
                     self.panels[self.active].on_hover(x, y);
                     if self.panels[self.active].on_wheel(notches) {
                         self.redraw();
@@ -2636,6 +2899,7 @@ impl App {
             }
             // Taken away (another window came up): no button-up follows.
             WM_CAPTURECHANGED => {
+                self.let_go();
                 self.end_tab_drag();
                 if std::mem::take(&mut self.pressed_in) && self.with_active(|p, ctx| p.on_press_end(false, ctx)) {
                     self.redraw();
@@ -2651,8 +2915,8 @@ impl App {
                 None
             }
             WM_MOUSEMOVE if self.tab_drag.is_some() => {
-                let (x, _) = self.dip_from_lparam(lparam);
-                self.drag_tab(x);
+                let (x, y) = self.dip_from_lparam(lparam);
+                self.drag_tab(self.along_tabs(x, y));
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE if self.pressed_in => {
@@ -3256,6 +3520,111 @@ mod tests {
         assert!(until(10_000, &|| app().panels[ai(app())].live().is_none()), "it goes on without an end");
         wait(900);
         take("6-end");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The island is carried from the top to both sides and back, and opened
+    /// there; pictures of the screen go to NP_SHOTS. The pointer isn't moved. With
+    /// NP_CONFIG, a config.toml to do it with.
+    #[test]
+    #[ignore = "opens an island on the screen and takes pictures of it"]
+    fn live_island_carried_to_the_sides() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW};
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key) = Default::default();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        let wait = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let screen = app().monitor.rect;
+        let take = |name: &str, r: RectI| {
+            let r = RectI { left: r.left.max(screen.left), top: r.top.max(screen.top), right: r.right.min(screen.right), bottom: r.bottom.min(screen.bottom) };
+            let shot = tools::capture::grab(r).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("carry-{name}-{}x{}.raw", r.width(), r.height())), shot.px).unwrap();
+            }
+        };
+        let around = |by: i32| {
+            let r = app().target_rect;
+            RectI { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by }
+        };
+        let at = |x: i32, y: i32| app().pretend = Some(POINT { x, y });
+        let send = |msg: u32| unsafe {
+            let (r, w) = (app().target_rect, app().window_rect);
+            let (x, y) = ((r.left + r.right) / 2 - w.left, (r.top + r.bottom) / 2 - w.top);
+            SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize)));
+        };
+        at(screen.left + 400, screen.bottom - 200);
+        wait(1200);
+        take("0-top", around(14));
+        // To the left, the right, and back to the top.
+        for (n, side, x, y) in [("1-left", IslandSide::Left, screen.left + 90, screen.top + screen.height() / 3), ("2-right", IslandSide::Right, screen.right - 60, screen.top + screen.height() / 2 + 20), ("3-top", IslandSide::Top, screen.left + screen.width() / 2 + 20, screen.top + 30)] {
+            let r = app().target_rect;
+            let from = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            at(from.0, from.1);
+            send(WM_LBUTTONDOWN);
+            assert!(app().carry.is_some(), "{n}: not taken: {:?} {:?} shrinking {} hidden {} {:?} {:?}", app().size, app().presence, app().shrinking, app().idle_hidden(), app().target_rect, app().shape_animations);
+            for k in 1..=12 {
+                at(from.0 + (x - from.0) * k / 12, from.1 + (y - from.1) * k / 12);
+                send(WM_MOUSEMOVE);
+                wait(12);
+            }
+            wait(300);
+            let hand = app().pretend.unwrap();
+            take(&format!("{n}-a-carried"), RectI { left: hand.x - 330, top: hand.y - 260, right: hand.x + 330, bottom: hand.y + 260 });
+            send(WM_LBUTTONUP);
+            assert_eq!(app().cfg.current.island.side, side);
+            wait(1100);
+            assert!(!app().wide && app().carry.is_none() && app().window_rect != app().wide_frame(), "{n}: still wide");
+            let r = app().target_rect;
+            match side {
+                IslandSide::Left => assert_eq!(r.left, screen.left),
+                IslandSide::Right => assert_eq!(r.right, screen.right),
+                IslandSide::Top => assert_eq!(r.top, screen.top),
+            }
+            take(&format!("{n}-b-closed"), around(40));
+            // The pointer has left; a click then opens it.
+            at(screen.left + 400, screen.bottom - 200);
+            wait(200);
+            send(WM_LBUTTONDOWN);
+            send(WM_LBUTTONUP);
+            assert_eq!(app().size, SizeClass::Expanded, "{n}: a click opens it");
+            app().held_until = Some(u64::MAX);
+            wait(900);
+            take(&format!("{n}-c-open"), around(30));
+            app().select_tab(PanelId::Ai);
+            wait(600);
+            take(&format!("{n}-d-agent"), around(30));
+            app().collapse();
+            wait(700);
+            app().push_popup(PopupKind::Agent { ok: true, detail: "Export PDF udah ada di halaman laporan".into() });
+            wait(700);
+            take(&format!("{n}-e-popup"), around(30));
+            app().popups.clear();
+            app().show_current_popup();
+            // Until its spring has settled it can't be taken.
+            wait(1400);
+        }
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }

@@ -258,6 +258,8 @@ pub struct LiveDetail {
     pub what: String,
     pub added: usize,
     pub removed: usize,
+    /// A sign for what it does, where there is no room for words.
+    pub sign: Option<(char, crate::config::Rgba)>,
 }
 
 /// What the closed island shows for a live activity.

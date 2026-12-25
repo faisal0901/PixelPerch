@@ -170,7 +170,7 @@ impl TimePanel {
             let st = TextStyle { size: 13.5, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
             p.icon(GLYPH_TIME, RectF { y: mid - 44.0, h: 30.0, ..r }, 24.0, theme.subtext);
             p.text(tr("Nothing counted here yet"), RectF { y: mid - 6.0, h: 20.0, ..r }, &st);
-            p.text(tr("It stays on your PC. Off in Settings, Tabs."), RectF { y: mid + 14.0, h: 18.0, ..r }, &TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st });
+            p.caption(tr("It stays on your PC. Off in Settings, Tabs."), RectF { y: mid + 14.0, h: 18.0, ..r }, &TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st });
             return;
         };
         let shown = apps.len().min(MOST);
@@ -227,13 +227,20 @@ impl Panel for TimePanel {
             self.log = c.log();
         }
         self.clear_armed = self.clear_armed.filter(|t| clear_confirmed(Some(*t), tick_ms()));
-        let left = RectF { w: LEFT_W, ..area };
+        let stands = crate::layout::stands(area);
+        let left = if stands { RectF { h: (area.h * 0.44).min(236.0), ..area } } else { RectF { w: LEFT_W, ..area } };
         self.draw_head(p, left, today, hits);
         self.draw_total(p, RectF { x: left.x + 2.0, y: left.y + PILL_H + 8.0, w: left.w - 2.0, ..left }, today);
         let top = PILL_H + 8.0 + 58.0;
         self.draw_days(p, RectF { y: left.y + top, h: left.h - top, ..left }, today, hits);
-        let x = area.x + LEFT_W + GAP;
-        self.draw_apps(p, RectF { x, w: area.x + area.w - x, ..area }, today);
+        let apps = if stands {
+            let y = left.y + left.h + GAP;
+            RectF { y, h: area.y + area.h - y, ..area }
+        } else {
+            let x = area.x + LEFT_W + GAP;
+            RectF { x, w: area.x + area.w - x, ..area }
+        };
+        self.draw_apps(p, apps, today);
     }
 
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {

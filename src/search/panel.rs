@@ -41,6 +41,8 @@ const ICON: f32 = 18.0;
 const ICON_PX: i32 = 32;
 const MOST_ICONS: usize = 300;
 const DETAIL_W: f32 = 190.0;
+/// A name has this much, at least, before what stands beside it.
+const NAME_LEAST: f32 = 120.0;
 const SHOW_W: f32 = 26.0;
 /// Room in the field for a long path.
 const MOST_TYPED: usize = 1024;
@@ -370,7 +372,7 @@ impl SearchPanel {
             right = b.x - 4.0;
         }
         let name_st = TextStyle { size: 13.0, weight: if here { 600 } else { 400 }, color: theme.text, ..TextStyle::default() };
-        let name_w = if f.detail.is_empty() { right - x } else { (right - x - DETAIL_W).max(120.0).max((p.text_width(f.shown_name(), &name_st) + 2.0).min(right - x - 60.0)) };
+        let name_w = if f.detail.is_empty() { right - x } else { (right - x - DETAIL_W).max(NAME_LEAST).max((p.text_width(f.shown_name(), &name_st) + 2.0).min(right - x - 60.0)) };
         p.text(f.shown_name(), RectF { x, y: r.y, w: name_w, h: r.h }, &name_st);
         let dx = x + name_w + 10.0;
         let detail = if here && self.failed { tr("Couldn't be opened") } else { f.shown_detail() };
@@ -389,9 +391,10 @@ impl SearchPanel {
         let clear_w = p.text_width(tr("Clear"), &st).ceil() + 18.0;
         let clear = RectF { x: head.x + head.w - clear_w + 9.0, w: clear_w, ..head };
         hits.push(HitRegion { rect: clear, action: Action::Search(SearchAction::ForgetAll), drag: false });
-        let w = (list.w - COLUMN_GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
+        let columns = if crate::layout::stands(list) { 1 } else { COLUMNS };
+        let w = (list.w - COLUMN_GAP * (columns - 1) as f32) / columns as f32;
         let (_, row_h) = recent_fit(list.h - RECENT_HEAD);
-        for i in 0..self.found.len().min(self.rows * COLUMNS) {
+        for i in 0..self.found.len().min(self.rows * columns) {
             let (column, row) = (i / self.rows, i % self.rows);
             let r = RectF { x: list.x + column as f32 * (w + COLUMN_GAP), y: list.y + RECENT_HEAD + row as f32 * row_h, w, h: row_h };
             self.draw_recent_row(p, r, i, hits);
@@ -430,9 +433,9 @@ impl SearchPanel {
         let theme = p.theme.clone();
         let st = TextStyle { size: 12.5, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
         let y = r.y + r.h / 2.0 - 22.0;
-        p.text(tr("Apps, Windows settings and your files, by name"), RectF { y, h: 20.0, ..r }, &st);
+        let h = p.caption(tr("Apps, Windows settings and your files, by name"), RectF { y, h: 20.0, ..r }, &st);
         let keys = if self.no_files { tr("Windows' search isn't running, so files are left out") } else { tr("Enter opens  ·  Ctrl+Enter shows the folder  ·  Esc closes") };
-        p.text(keys, RectF { y: y + 22.0, h: 20.0, ..r }, &TextStyle { size: 11.5, ..st });
+        p.caption(keys, RectF { y: y + h + 2.0, h: 20.0, ..r }, &TextStyle { size: 11.5, ..st });
     }
 }
 

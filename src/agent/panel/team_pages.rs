@@ -9,6 +9,7 @@ use crate::agent::team::MOST_MEMBERS;
 const HEAD: f32 = 32.0;
 const MEMBER_H: f32 = 38.0;
 const LEAD_W: f32 = 172.0;
+const LEAD_H: f32 = 146.0;
 const LABEL_W: f32 = 68.0;
 const FIELD_H: f32 = 32.0;
 const JOB_H: f32 = 52.0;
@@ -84,7 +85,7 @@ impl AgentPanel {
 
     pub(super) fn draw_team(&mut self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        self.draw_head(p, r, "Tim orchestrator", hits);
+        self.draw_head(p, r, if self.stands { "Tim" } else { "Tim orchestrator" }, hits);
         let st = TextStyle { size: 13.0, weight: 600, color: INK, align: Align::Center, ..TextStyle::default() };
         let w = p.text_width("Pakai tim ini", &st).ceil() + 30.0;
         let done = RectF { x: r.x + r.w - w, w, h: 30.0, ..r };
@@ -93,20 +94,25 @@ impl AgentPanel {
         hits.push(hit(done, AgentAction::UseTeam));
 
         let body = RectF { y: r.y + HEAD + 7.0, h: r.h - HEAD - 7.0, ..r };
-        let lead = RectF { w: LEAD_W, ..body };
+        // Who leads stands beside the members, or above them.
+        let lead = if self.stands { RectF { h: LEAD_H, ..body } } else { RectF { w: LEAD_W, ..body } };
         p.round_rect(lead, 18.0, faint(theme.text, 0x1A));
         let mark = RectF { x: lead.x + 12.0, y: lead.y + 12.0, w: 34.0, h: 34.0 };
         p.round_rect(mark, 17.0, faint(CLAY, 0x33));
         self.brands.draw(p, Brand::Claude, mark.inset(8.0));
         p.text("Yang ngatur", RectF { x: mark.x + 43.0, w: 100.0, ..mark }, &TextStyle { size: 13.5, weight: 600, color: theme.text, ..TextStyle::default() });
-        if let Some(l) = p.lines("Selalu Claude. Bagi tugas, cek hasil, lalu gabungin.", LEAD_W - 24.0, &TextStyle { size: 12.5, ..TextStyle::default() }) {
+        if let Some(l) = p.lines("Selalu Claude. Bagi tugas, cek hasil, lalu gabungin.", lead.w - 24.0, &TextStyle { size: 12.5, ..TextStyle::default() }) {
             p.draw_lines(&l, lead.x + 12.0, mark.y + 43.0, theme.subtext);
         }
         let which = usize::from(self.kept.team.lead() == "sonnet");
-        let at = RectF { x: lead.x + 12.0, y: lead.y + lead.h - 46.0, w: LEAD_W - 24.0, h: 34.0 };
+        let at = RectF { x: lead.x + 12.0, y: lead.y + lead.h - 46.0, w: lead.w - 24.0, h: 34.0 };
         segments(p, at, ["Opus", "Sonnet"], which, [AgentAction::Lead("opus"), AgentAction::Lead("sonnet")], hits);
 
-        let view = RectF { x: body.x + LEAD_W + 12.0, w: body.w - LEAD_W - 12.0, ..body };
+        let view = if self.stands {
+            RectF { y: body.y + LEAD_H + 10.0, h: body.h - LEAD_H - 10.0, ..body }
+        } else {
+            RectF { x: body.x + LEAD_W + 12.0, w: body.w - LEAD_W - 12.0, ..body }
+        };
         let more = self.kept.team.members.len() < MOST_MEMBERS;
         let all = self.kept.team.members.len() as f32 * (MEMBER_H + 4.0) + if more { 30.0 } else { 0.0 };
         self.scrolls(view, all);
@@ -180,7 +186,7 @@ impl AgentPanel {
         p.text(&words, RectF { x: x + 12.0, w: model_w, ..model }, &st);
         p.icon(GLYPH_DOWN, RectF { x: x + model_w + 16.0, w: 12.0, ..model }, 8.0, theme.subtext);
         hits.push(hit(model, AgentAction::Open(Pop::Model)));
-        let may = RectF { x: r.x + r.w - 6.0 - 184.0, y: y - 1.0, w: 184.0, h: 34.0 };
+        let may = if self.stands { RectF { x, y: y + FIELD_H + 8.0, w, h: 34.0 } } else { RectF { x: r.x + r.w - 6.0 - 184.0, y: y - 1.0, w: 184.0, h: 34.0 } };
         segments(p, may, ["Baca saja", "Boleh edit"], usize::from(m.edit), [AgentAction::May(false), AgentAction::May(true)], hits);
     }
 

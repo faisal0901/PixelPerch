@@ -209,6 +209,13 @@ impl Panel for NotesPanel {
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         self.save(false);
         self.delete_armed = self.delete_armed.filter(|t| clear_confirmed(Some(*t), tick_ms()));
+        if crate::layout::stands(area) {
+            // As high as its notes need, but most of the room is to write in.
+            let rows = self.notes.len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP;
+            let h = (ROW_H + 6.0 + rows).min(area.h * 0.38);
+            self.draw_list(p, RectF { h, ..area }, hits);
+            return self.draw_note(p, RectF { y: area.y + h + GAP, h: area.h - h - GAP, ..area }, hits);
+        }
         self.draw_list(p, RectF { w: LIST_W, ..area }, hits);
         self.draw_note(p, RectF { x: area.x + LIST_W + GAP, w: area.w - LIST_W - GAP, ..area }, hits);
     }

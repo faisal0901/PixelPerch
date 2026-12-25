@@ -29,6 +29,7 @@ const WEATHER_SHARE: f32 = 0.50;
 const DRIVES_SHARE: f32 = 0.31;
 /// Never narrower than this, so its list and ring still fit.
 const TIMER_MIN_W: f32 = 96.0;
+const WEATHER_H: f32 = 204.0;
 /// The timer's name above its list of minutes.
 const TIMER_HEAD: f32 = 28.0;
 /// A minute button is never shorter than this to click; a short island
@@ -125,8 +126,16 @@ fn arc(cx: f32, cy: f32, r: f32, part: f32) -> Vec<Vector2> {
         .collect()
 }
 
-/// The weather, drives and timer side by side across `area` (#55).
+/// The weather, drives and timer side by side across `area` (#55), or one below
+/// the other on an island that stands.
 fn columns(area: RectF) -> (RectF, RectF, RectF) {
+    if crate::layout::stands(area) {
+        // The weather's lines have their fixed places; the others share the rest.
+        let weather = RectF { h: WEATHER_H.min(area.h * 0.44), ..area };
+        let each = (area.h - weather.h - 2.0 * GAP) / 2.0;
+        let drives = RectF { y: weather.y + weather.h + GAP, h: each, ..area };
+        return (weather, drives, RectF { y: drives.y + each + GAP, ..drives });
+    }
     let room = area.w - 2.0 * GAP;
     let timer_w = (room * (1.0 - WEATHER_SHARE - DRIVES_SHARE)).max(TIMER_MIN_W);
     let drives_w = room * DRIVES_SHARE;

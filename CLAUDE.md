@@ -93,6 +93,19 @@ run commands, and the others ask the user at the desk too (`HELPERS` and
 `CHANGES` in `run.rs`). `live_team` shows a
 whole team at work, and with NP_STOP that nothing is left running. The fork looks for no updates (`FORK` in `update/mod.rs`).
 
+**At a side of the screen** (`[island] side`: top, left or right; `along`: where
+along that edge, in percent; this fork's own). It is carried there by the closed
+island itself or by the handle beside the tabs (`Action::Grip`; `carry_on` and
+`let_go` in `app.rs`, `nearest_edge` in `layout.rs`). While it is carried the
+window covers the screen but for one line, so that nobody takes it for a
+fullscreen app. Closed there it shows signs, not words (`ui/stand.rs`); open it
+is narrow and tall (`side_w`, `side_h`) with its tabs in a column (`draw_rail`).
+A tab finds out from the room it gets (`layout::stands`) and lays itself out in
+one column. Draw a changed tab that way too: `NP_SIDE=left` or `right` with any
+`picture_` test. `live_island_carried_to_the_sides` does all of it on the screen
+without moving the pointer. For all this the closed pill takes clicks also where
+pointing opens it; the thin line doesn't.
+
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,
 `on_open`, `on_close`, `on_action`, `on_event`, and more with defaults
 (`on_press` and `on_press_move` for selecting text, `on_hover` for what the
@@ -443,7 +456,8 @@ it.
   Also: a password for Notes (#125), a widget ecosystem (#126), dots for apps
   with several windows (#129), a Task View button (#132), moving the island or
   CPU and memory on it (#133), app folders (#134), Windows' own right-click menu
-  (#138) and lyrics from NetEase (#141). Asked again and still no: Aero Peek
+  (#138) and lyrics from NetEase (#141). (This fork does move the island: its owner
+  asked for it.) Asked again and still no: Aero Peek
   (#165, #216, #238), moving the island (#169, #245).
 - **Also declined since 1.3.0:** dragging tray icons, or writing Windows' own
   tray settings (#168, #251); watching tray icons for blinking (#252); folders or

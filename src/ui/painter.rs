@@ -355,6 +355,27 @@ impl Painter<'_> {
         }
     }
 
+    /// Words in the middle of `r`, from its top down, that go on in further lines
+    /// where it is too narrow for one. How high that came out.
+    pub fn caption(&mut self, s: &str, r: RectF, st: &TextStyle) -> f32 {
+        let mut lines = vec![String::new()];
+        for word in s.split_whitespace() {
+            let last = lines.last_mut().expect("never empty");
+            let longer = if last.is_empty() { word.to_string() } else { format!("{last} {word}") };
+            if last.is_empty() || self.text_width(&longer, st) <= r.w {
+                *last = longer;
+            } else {
+                lines.push(word.to_string());
+            }
+        }
+        let one = lines.len() == 1;
+        let h = if one { r.h } else { (st.size * 1.4).ceil() };
+        for (i, line) in lines.iter().enumerate() {
+            self.text(line, RectF { y: r.y + i as f32 * h, h, ..r }, &TextStyle { align: Align::Center, ..*st });
+        }
+        lines.len() as f32 * h
+    }
+
     /// Text of several lines, `w` wide, from the top down.
     pub fn lines(&self, s: &str, w: f32, st: &TextStyle) -> Option<IDWriteTextLayout> {
         // These are placed by their start, which mirrored is on the right.
@@ -758,6 +779,15 @@ pub mod shot {
     pub fn tab_as(name: &str, id: PanelId, f: impl FnOnce(&mut Painter, RectF, &mut Vec<HitRegion>)) {
         let order = crate::panels::panel_order(&crate::config::Config::default().panels);
         let island = crate::config::IslandCfg::default();
+        // With NP_SIDE=left or right, as it is at that side of the screen.
+        if let Ok(side) = std::env::var("NP_SIDE") {
+            return clear(name, island.side_w as u32, island.side_h as u32, |p| {
+                let mut hits = Vec::new();
+                let full = RectF { x: 0.0, y: 0.0, w: island.side_w, h: island.side_h };
+                let area = crate::ui::tabs::draw_rail(p, full, side == "left", &order, id, None, &mut hits);
+                f(p, area, &mut hits);
+            });
+        }
         let shoulders = 2.0 * crate::layout::shoulder_dip(&island, crate::layout::SizeClass::Expanded);
         let w = std::env::var("NP_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(island.expanded_w) - shoulders;
         clear(name, w as u32, 260, |p| {

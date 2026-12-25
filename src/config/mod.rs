@@ -65,6 +65,27 @@ pub enum Shape {
     Hanging,
 }
 
+/// The edge of the screen the island is at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IslandSide {
+    #[default]
+    Top,
+    Left,
+    Right,
+}
+
+impl IslandSide {
+    /// As `config.toml` has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            IslandSide::Top => "top",
+            IslandSide::Left => "left",
+            IslandSide::Right => "right",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OpenOn {
@@ -164,6 +185,15 @@ impl Default for General {
 #[serde(default, deny_unknown_fields)]
 pub struct IslandCfg {
     pub shape: Shape,
+    pub side: IslandSide,
+    /// Where along that edge its middle is, in percent.
+    pub along: f32,
+    /// The open island at the left or right: narrow and tall.
+    pub side_w: f32,
+    pub side_h: f32,
+    /// How high the screen is that it is on (DIP; 0: not known). Not a setting.
+    #[serde(skip)]
+    pub room: f32,
     pub collapsed_w: f32,
     pub collapsed_h: f32,
     pub expanded_w: f32,
@@ -218,6 +248,11 @@ impl Default for IslandCfg {
     fn default() -> Self {
         Self {
             shape: Shape::Hanging,
+            side: IslandSide::Top,
+            along: 50.0,
+            side_w: 336.0,
+            side_h: 560.0,
+            room: 0.0,
             collapsed_w: 200.0,
             collapsed_h: 34.0,
             expanded_w: 560.0,

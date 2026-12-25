@@ -100,7 +100,7 @@ fn sign(p: &mut Painter, r: RectF, glyph: char, color: Rgba, title: &str, detail
     p.icon(glyph, RectF { y: mid - 45.0, h: 33.0, ..r }, 27.0, color);
     let st = TextStyle { size: 14.0, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
     p.text(title, RectF { y: mid - 4.0, h: 20.0, ..r }, &st);
-    p.text(detail, RectF { y: mid + 17.0, h: 18.0, ..r }, &TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st });
+    p.caption(detail, RectF { x: r.x + 8.0, y: mid + 17.0, w: r.w - 16.0, h: 18.0 }, &TextStyle { size: 12.0, weight: 400, color: theme.subtext, ..st });
 }
 
 impl ShelfPanel {
@@ -195,6 +195,9 @@ impl ShelfPanel {
     fn draw_head(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
         let st = TextStyle { size: 12.5, weight: 600, color: theme.text, ..TextStyle::default() };
+        // With two rows the words are above the buttons.
+        let two = r.h > HEAD;
+        let (above, r) = (RectF { h: HEAD, ..r }, RectF { y: r.y + r.h - HEAD, h: HEAD, ..r });
         let mut right = r.x + r.w;
         let mut pill = |p: &mut Painter, glyph: Option<char>, label: &str, a: ShelfAction| {
             let mid = TextStyle { size: 12.0, align: Align::Center, ..st };
@@ -216,7 +219,8 @@ impl ShelfPanel {
         self.draw_switch(p, RectF { w: right - r.x, ..r }, hits);
         right -= switch_w(p) + GAP;
         let words = trf("{} on the shelf", &[&self.items.len()]);
-        p.text(self.trouble.map_or(words.as_str(), tr), RectF { x: r.x + 2.0, w: right - r.x - 4.0, ..r }, &st);
+        let line = if two { RectF { x: r.x + 2.0, w: r.w - 4.0, ..above } } else { RectF { x: r.x + 2.0, w: right - r.x - 4.0, ..r } };
+        p.text(self.trouble.map_or(words.as_str(), tr), line, &st);
     }
 
     /// Copy or Move, at the right end of `r`.
@@ -315,8 +319,9 @@ impl Panel for ShelfPanel {
             sign(p, area, GLYPH_SHELF, theme.subtext, tr("Drop files here"), tr("Then go to another folder or app and drag them out again"));
             return;
         }
-        self.draw_head(p, RectF { h: HEAD, ..area }, hits);
-        self.draw_tiles(p, RectF { y: area.y + HEAD + 8.0, h: area.h - HEAD - 8.0, ..area }, hits);
+        let head = if crate::layout::stands(area) { 2.0 * HEAD + 2.0 } else { HEAD };
+        self.draw_head(p, RectF { h: head, ..area }, hits);
+        self.draw_tiles(p, RectF { y: area.y + head + 8.0, h: area.h - head - 8.0, ..area }, hits);
     }
 
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {

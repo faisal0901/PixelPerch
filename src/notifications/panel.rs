@@ -202,7 +202,7 @@ impl NotifPanel {
         let t = TextStyle { size: 14.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
         p.text(title, RectF { y: mid - 10.0, h: 20.0, ..r }, &t);
         let s = TextStyle { size: 12.0, color: theme.subtext, align: Align::Center, ..TextStyle::default() };
-        p.text(sub, RectF { y: mid + 12.0, h: 18.0, ..r }, &s);
+        p.caption(sub, RectF { y: mid + 12.0, h: 18.0, ..r }, &s);
     }
 
     fn draw_head(&self, p: &mut Painter, r: RectF, count: usize, hits: &mut Vec<HitRegion>) {

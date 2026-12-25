@@ -146,8 +146,13 @@ fn chip_fit(text: f32, n: usize, room: f32) -> (f32, f32) {
     (pad, CHIP_TEXT * ((free - 2.0 * n * pad) / text).clamp(0.5, 1.0))
 }
 
-/// Where card `i` goes: down a column, then on to the next.
+/// Where card `i` goes: down a column, then on to the next; all in one column
+/// on an island that stands.
 fn card_rect(i: usize, area: RectF, scroll: f32) -> RectF {
+    if crate::layout::stands(area) {
+        let h = (area.w * 9.0 / 16.0).round();
+        return RectF { y: area.y + i as f32 * (h + GAP) - scroll, h, ..area };
+    }
     let h = (area.h - GAP * (ROWS - 1) as f32) / ROWS as f32;
     let w = (h * 16.0 / 9.0).round();
     let (col, row) = ((i / ROWS) as f32, (i % ROWS) as f32);
@@ -159,11 +164,19 @@ fn max_scroll(n: usize, area: RectF) -> f32 {
         return 0.0;
     }
     let last = card_rect(n - 1, area, 0.0);
+    if crate::layout::stands(area) {
+        return (last.y + last.h - area.y - area.h).max(0.0);
+    }
     (last.x + last.w - area.x - area.w).max(0.0)
 }
 
 /// The part of `r` inside `view`.
 fn visible(r: RectF, view: RectF) -> Option<RectF> {
+    let (y, bottom) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h));
+    if bottom - y <= 1.0 {
+        return None;
+    }
+    let r = RectF { y, h: bottom - y, ..r };
     let (x, right) = (r.x.max(view.x), (r.x + r.w).min(view.x + view.w));
     (right - x > 1.0).then_some(RectF { x, w: right - x, ..r })
 }
@@ -177,8 +190,10 @@ impl WallPanel {
         self.shelves.entry(self.section).or_default()
     }
 
-    /// The chips on the left, the section's switch on the right.
-    fn draw_head(&self, p: &mut Painter, r: RectF, theme: &Theme, hits: &mut Vec<HitRegion>) {
+    /// The chips on the left, the section's switch on the right. On an island
+    /// that stands the chips go on in further rows; how high it came out.
+    fn draw_head(&self, p: &mut Painter, r: RectF, theme: &Theme, hits: &mut Vec<HitRegion>) -> f32 {
+        let stands = crate::layout::stands(r);
         let (sw, sh) = SWITCH;
         let on = self.daily == Some(self.section);
         let track = RectF { x: r.x + r.w - sw, y: r.y + (r.h - sh) / 2.0, w: sw, h: sh };
@@ -197,12 +212,17 @@ impl WallPanel {
         let st = TextStyle { size: CHIP_TEXT, weight: 600, align: Align::Center, ..TextStyle::default() };
         // A little more than measured: each width is rounded up below.
         let names: f32 = SECTIONS.iter().map(|(_, _, name)| p.text_width(tr(name), &st) + 1.0).sum();
-        let (pad, size) = chip_fit(names, SECTIONS.len(), words.x - r.x);
+        let (pad, size) = if stands { (CHIP_PAD, CHIP_TEXT) } else { chip_fit(names, SECTIONS.len(), words.x - r.x) };
         let st = TextStyle { size, ..st };
-        let mut x = r.x;
+        let (mut x, mut r) = (r.x, r);
+        let (left, top, mut end) = (r.x, r.y, words.x - 6.0);
         for (section, _, name) in SECTIONS {
             let name = tr(name);
             let w = p.text_width(name, &st).ceil() + 2.0 * pad;
+            if stands && x + w > end {
+                (x, end) = (left, r.x + r.w);
+                r.y += CHIP_H + 4.0;
+            }
             let chip = RectF { x, y: r.y + (r.h - CHIP_H) / 2.0, w, h: CHIP_H };
             let here = section == self.section;
             p.light_as(chip, CHIP_H / 2.0);
@@ -216,6 +236,7 @@ impl WallPanel {
             hits.push(HitRegion { rect: RectF { w: w + CHIP_GAP, y: r.y, h: r.h, ..chip }, action: Action::Wall(WallAction::Section(section)), drag: false });
             x += w + CHIP_GAP;
         }
+        r.y + r.h - top
     }
 
     /// What went wrong, over the cards' lower edge.
@@ -391,8 +412,9 @@ impl Panel for WallPanel {
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        self.draw_head(p, RectF { h: HEAD_H, y: area.y - 4.0, ..area }, &theme, hits);
-        let strip = RectF { y: area.y + HEAD_H, h: area.h - HEAD_H, ..area };
+        let head = self.draw_head(p, RectF { h: HEAD_H, y: area.y - 4.0, ..area }, &theme, hits);
+        let strip = RectF { y: area.y + head, h: area.h - head, ..area };
+        let stands = crate::layout::stands(area);
         let shelf = self.shelf();
         if shelf.pictures.is_empty() {
             self.draw_empty(p, strip, &theme, hits);
@@ -403,7 +425,7 @@ impl Panel for WallPanel {
         }
         let cards = cards(&shelf.pictures);
         shelf.scroll = shelf.scroll.clamp(0.0, max_scroll(cards.len(), strip));
-        crate::ui::scroll::report(strip, shelf.scroll, strip.w + max_scroll(cards.len(), strip), true, WHEEL_STEP);
+        crate::ui::scroll::report(strip, shelf.scroll, if stands { strip.h } else { strip.w } + max_scroll(cards.len(), strip), !stands, WHEEL_STEP);
         let scroll = shelf.scroll;
         p.push_clip(strip);
         for (i, pick) in cards.iter().enumerate() {

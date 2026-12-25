@@ -1,6 +1,6 @@
 //! Pure island geometry: where the island sits on a monitor and its size per state.
 
-use crate::config::{IslandCfg, Shape};
+use crate::config::{IslandCfg, IslandSide, Shape};
 
 /// Integer rectangle in physical pixels (screen coordinates). Right/bottom exclusive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -98,8 +98,55 @@ pub const OPEN_WIDTH_MIN: f32 = 520.0;
 pub const SLIM_H_MIN: f32 = 2.0;
 pub const SLIM_H_MAX: f32 = 12.0;
 
+/// Whether what a tab gets to draw in is narrow and tall: the island is open at
+/// a side of the screen.
+pub fn stands(area: RectF) -> bool {
+    area.w < 400.0
+}
+
+/// Closed at a side of the screen it stands: this narrow, and this high with
+/// the time in it or with two signs.
+const STAND_W: f32 = 36.0;
+const STAND_IDLE_H: f32 = 62.0;
+const STAND_LIVE_H: f32 = 88.0;
+const STAND_LEVEL: (f32, f32) = (44.0, 170.0);
+const STAND_POPUP: (f32, f32) = (264.0, 78.0);
+/// The open island there, and what stays free of a low screen.
+pub const SIDE_W_MIN: f32 = 300.0;
+pub const SIDE_H_MIN: f32 = 420.0;
+const SCREEN_REST: f32 = 24.0;
+
+fn standing_size(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
+    let ends = 2.0 * shoulder_dip(cfg, size);
+    let (w, h) = match size {
+        SizeClass::Slim => return (cfg.slim_h.clamp(SLIM_H_MIN, SLIM_H_MAX), cfg.slim_w),
+        SizeClass::Idle => (STAND_W * cfg.clock_scale(), STAND_IDLE_H * cfg.clock_scale()),
+        SizeClass::Collapsed | SizeClass::Music => (STAND_W, STAND_LIVE_H),
+        SizeClass::Level => STAND_LEVEL,
+        SizeClass::Popup => STAND_POPUP,
+        SizeClass::Ask => crate::agent::ask::SIDE_SIZE,
+        SizeClass::Expanded => {
+            let most = if cfg.room > 0.0 { cfg.room - SCREEN_REST - ends } else { f32::MAX };
+            (cfg.side_w.max(SIDE_W_MIN), cfg.side_h.max(SIDE_H_MIN).min(most))
+        }
+    };
+    (w, h + ends)
+}
+
+/// The island's body inside its size: a hanging notch's shoulders take the ends.
+pub fn body_dip(cfg: &IslandCfg, size: SizeClass) -> RectF {
+    let ((w, h), sh) = (island_size_dip(cfg, size), shoulder_dip(cfg, size));
+    match cfg.side {
+        IslandSide::Top => RectF { x: sh, y: 0.0, w: w - 2.0 * sh, h },
+        _ => RectF { x: 0.0, y: sh, w, h: h - 2.0 * sh },
+    }
+}
+
 /// Island size in DIPs for a state.
 pub fn island_size_dip(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
+    if cfg.side != IslandSide::Top {
+        return standing_size(cfg, size);
+    }
     match size {
         SizeClass::Slim => (cfg.slim_w, cfg.slim_h.clamp(SLIM_H_MIN, SLIM_H_MAX)),
         SizeClass::Idle => {
@@ -129,17 +176,68 @@ pub fn island_size_dip(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
     }
 }
 
-/// The island's screen rectangle: horizontally centred on the monitor, at the top.
+/// Free at both ends of the edge the island is at (DIP).
+const END_DIP: f32 = 8.0;
+
+/// The start of something `long` with its middle at `percent` of `from..to`,
+/// which stays inside by `end`.
+fn along(from: i32, to: i32, long: i32, percent: f32, end: i32) -> i32 {
+    let off = ((percent.clamp(0.0, 100.0) - 50.0) / 100.0 * (to - from) as f32).round() as i32;
+    let (least, most) = (from + end, to - end - long);
+    let middle = from + (to - from - long) / 2;
+    if least > most { middle } else { (middle + off).clamp(least, most) }
+}
+
+/// The edge nearest to a point of the screen, and how far along it the point
+/// is, in percent. Close to its middle (`pull` px) it is the middle.
+pub fn nearest_edge(area: RectI, x: i32, y: i32, pull: i32) -> (IslandSide, f32) {
+    let far = [(IslandSide::Top, y - area.top), (IslandSide::Left, x - area.left), (IslandSide::Right, area.right - x)];
+    let side = far.into_iter().min_by_key(|f| f.1).map_or(IslandSide::Top, |f| f.0);
+    let (at, from, long) = if side == IslandSide::Top { (x, area.left, area.width()) } else { (y, area.top, area.height()) };
+    let percent = ((at - from) as f32 * 100.0 / long.max(1) as f32).clamp(0.0, 100.0);
+    let off = at - from - long / 2;
+    (side, if off.abs() <= pull { 50.0 } else { (percent * 10.0).round() / 10.0 })
+}
+
+/// The island's screen rectangle: at its edge, as far along it as is set (the
+/// middle, unless it was carried elsewhere).
 pub fn island_rect(monitor: RectI, scale: f32, cfg: &IslandCfg, size: SizeClass) -> RectI {
     let (w_dip, h_dip) = island_size_dip(cfg, size);
     let w = (w_dip * scale).round() as i32;
     let h = (h_dip * scale).round() as i32;
-    let top = match (cfg.shape, size) {
-        (_, SizeClass::Slim) | (Shape::Hanging, _) => monitor.top,
-        (Shape::Floating, _) => monitor.top + (cfg.top_offset * scale).round() as i32,
+    let gap = match (cfg.shape, size) {
+        (_, SizeClass::Slim) | (Shape::Hanging, _) => 0,
+        (Shape::Floating, _) => (cfg.top_offset * scale).round() as i32,
     };
-    let left = monitor.left + (monitor.width() - w) / 2;
+    let end = (END_DIP * scale).round() as i32;
+    let (left, top) = match cfg.side {
+        IslandSide::Top => (along(monitor.left, monitor.right, w, cfg.along, end), monitor.top + gap),
+        side => {
+            let top = along(monitor.top, monitor.bottom, h, cfg.along, end);
+            (if side == IslandSide::Left { monitor.left + gap } else { monitor.right - gap - w }, top)
+        }
+    };
     RectI { left, top, right: left + w, bottom: top + h }
+}
+
+/// The same for an island at the left or right: beside a bar on its own side,
+/// and between bars along the top and bottom.
+fn beside_bars(screen: RectI, work: RectI, clear: i32, side: IslandSide) -> RectI {
+    let bar = |held: i32, long: i32| held > 0 && held <= long / 4;
+    let mut r = screen;
+    if bar(work.top - screen.top, screen.height()) {
+        r.top = work.top;
+    }
+    if bar(screen.bottom - work.bottom, screen.height()) {
+        r.bottom = work.bottom;
+    }
+    if side == IslandSide::Left && bar(work.left - screen.left, screen.width()) {
+        r.left = work.left + clear;
+    }
+    if side == IslandSide::Right && bar(screen.right - work.right, screen.width()) {
+        r.right = work.right - clear;
+    }
+    r
 }
 
 /// Where the island may sit on `screen`: below a bar along the top (Windows'
@@ -164,8 +262,9 @@ pub fn reserved_strip(monitor: RectI, scale: f32, cfg: &IslandCfg) -> RectI {
 
 /// Where the island may sit. While it keeps room, the top of the work area
 /// is its own strip, so the island stays at the top of the screen.
-pub fn island_space(screen: RectI, work: Option<RectI>, clear: i32, keeping_room: bool) -> RectI {
+pub fn island_space(screen: RectI, work: Option<RectI>, clear: i32, keeping_room: bool, side: IslandSide) -> RectI {
     match work {
+        Some(w) if side != IslandSide::Top => beside_bars(screen, w, clear, side),
         Some(w) if !keeping_room => below_top_bar(screen, w, clear),
         _ => screen,
     }
@@ -193,12 +292,14 @@ pub fn shoulder_dip(cfg: &IslandCfg, size: SizeClass) -> f32 {
 
 /// Corner radius in physical pixels, never more than half the island height.
 pub fn corner_radius(cfg: &IslandCfg, size: SizeClass, scale: f32) -> f32 {
-    let (_, h) = island_size_dip(cfg, size);
+    let (w, h) = island_size_dip(cfg, size);
+    // One that stands is round at one side only: there it may be as round as it is wide.
+    let most = if cfg.side == IslandSide::Top { h / 2.0 } else { w.min(h / 2.0) };
     let r = match size {
         SizeClass::Slim | SizeClass::Idle | SizeClass::Collapsed | SizeClass::Music => cfg.radius_collapsed,
         SizeClass::Level | SizeClass::Popup | SizeClass::Ask | SizeClass::Expanded => cfg.radius_expanded,
     };
-    r.min(h / 2.0) * scale
+    r.min(most) * scale
 }
 
 #[cfg(test)]
@@ -317,9 +418,9 @@ mod tests {
         let screen = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
         // The work area starts below the island's own strip.
         let work = RectI { top: 50, ..screen };
-        assert_eq!(island_space(screen, Some(work), 6, true), screen);
-        assert_eq!(island_space(screen, Some(work), 6, false), RectI { top: 56, ..screen }, "another bar: below it");
-        assert_eq!(island_space(screen, None, 6, false), screen);
+        assert_eq!(island_space(screen, Some(work), 6, true, IslandSide::Top), screen);
+        assert_eq!(island_space(screen, Some(work), 6, false, IslandSide::Top), RectI { top: 56, ..screen }, "another bar: below it");
+        assert_eq!(island_space(screen, None, 6, false, IslandSide::Top), screen);
     }
 
     #[test]
@@ -391,6 +492,52 @@ mod tests {
     #[test]
     fn default_shape_is_the_hanging_notch() {
         assert_eq!(IslandCfg::default().shape, Shape::Hanging);
+    }
+
+    #[test]
+    fn at_a_side_it_stands_and_opens_towards_the_middle() {
+        let m = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let at = |side, along| IslandCfg { side, along, room: 1080.0, ..IslandCfg::default() };
+        for (side, edge) in [(IslandSide::Left, 0), (IslandSide::Right, 1920)] {
+            for size in SizeClass::ALL {
+                for along in [0.0, 30.0, 50.0, 100.0] {
+                    let r = island_rect(m, 1.0, &at(side, along), size);
+                    assert_eq!(if side == IslandSide::Left { r.left } else { r.right }, edge, "{side:?} {size:?}");
+                    assert!(r.top >= 8 && r.bottom <= 1072, "{side:?} {size:?} {along} {r:?}");
+                }
+            }
+            let closed = island_size_dip(&at(side, 50.0), SizeClass::Idle);
+            assert!(closed.1 > closed.0);
+            let open = island_rect(m, 1.0, &at(side, 50.0), SizeClass::Expanded);
+            assert_eq!((open.width(), open.height(), open.top), (336, 584, 248));
+        }
+        // On a low screen it keeps inside.
+        let low = IslandCfg { room: 517.0, ..at(IslandSide::Left, 50.0) };
+        assert_eq!(island_size_dip(&low, SizeClass::Expanded).1, 493.0);
+        let body = body_dip(&at(IslandSide::Left, 50.0), SizeClass::Expanded);
+        assert_eq!((body.x, body.y, body.w, body.h), (0.0, 12.0, 336.0, 560.0));
+    }
+
+    #[test]
+    fn it_goes_to_the_edge_it_is_dropped_near() {
+        let m = RectI { left: -1920, top: 0, right: 0, bottom: 1000 };
+        assert_eq!(nearest_edge(m, -1900, 300, 40), (IslandSide::Left, 30.0));
+        assert_eq!(nearest_edge(m, -20, 700, 40), (IslandSide::Right, 70.0));
+        assert_eq!(nearest_edge(m, -960, 200, 40), (IslandSide::Top, 50.0));
+        // Near the middle of the edge it is the middle; the bottom is no place for it.
+        assert_eq!(nearest_edge(m, -1910, 530, 40), (IslandSide::Left, 50.0));
+        assert_eq!(nearest_edge(m, -1500, 990, 40).0, IslandSide::Left);
+        // What was carried along the top stays on the screen when it opens.
+        let cfg = IslandCfg { along: 2.0, ..IslandCfg::default() };
+        assert_eq!(island_rect(m, 1.0, &cfg, SizeClass::Expanded).left, -1912);
+    }
+
+    #[test]
+    fn at_a_side_it_goes_beside_a_bar_and_not_over_one_at_the_bottom() {
+        let screen = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RectI { left: 60, bottom: 1032, ..screen };
+        assert_eq!(island_space(screen, Some(work), 6, false, IslandSide::Left), RectI { left: 66, bottom: 1032, ..screen });
+        assert_eq!(island_space(screen, Some(work), 6, false, IslandSide::Right), RectI { bottom: 1032, ..screen });
     }
 
     #[test]

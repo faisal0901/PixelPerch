@@ -17,7 +17,7 @@ use crate::taskbar::icons::{icon_pixels, opens};
 use crate::taskbar::pins;
 use crate::ui::brand::{Brand, Brands};
 use crate::ui::hit::{Action, HitRegion};
-use crate::ui::painter::{Painter, TextStyle};
+use crate::ui::painter::{Align, Painter, TextStyle};
 
 const DISC_R: f32 = 73.0;
 const LABEL_R: f32 = 27.0;
@@ -270,6 +270,18 @@ fn draw_pills(p: &mut Painter, r: RectF, places: &[Place], brands: &mut Brands, 
 
 pub fn draw(p: &mut Painter, area: RectF, last: Option<&Last>, places: &[Place], brands: &mut Brands, hits: &mut Vec<HitRegion>) {
     let theme = p.theme.clone();
+    if crate::layout::stands(area) {
+        // One below the other, in the middle.
+        let (cx, cy) = ((area.x + area.w / 2.0 - 8.0).round(), (area.y + area.h * 0.36).round());
+        draw_record(p, cx, cy, last.and_then(|l| l.art.as_ref()));
+        draw_arm(p, cx + ARM_X, cy);
+        let y = cy + DISC_R + 26.0;
+        let title = TextStyle { size: 20.0, weight: 700, color: theme.text, align: Align::Center, ..TextStyle::default() };
+        p.text(tr("Nothing playing"), RectF { y, h: 28.0, ..area }, &title);
+        let sub = TextStyle { size: 12.5, weight: 400, color: theme.subtext, ..title };
+        let h = p.caption(&second_line(last), RectF { y: y + 30.0, h: 18.0, ..area }, &sub);
+        return draw_pills(p, RectF { x: area.x + 8.0, y: y + 46.0 + h, w: area.w - 16.0, h: PILL_H }, places, brands, hits);
+    }
     let (cx, cy) = ((area.x + 8.0 + DISC_R).round(), (area.y + area.h / 2.0).round());
     draw_record(p, cx, cy, last.and_then(|l| l.art.as_ref()));
     draw_arm(p, cx + ARM_X, cy);
