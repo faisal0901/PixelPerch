@@ -36,6 +36,8 @@ pub enum PopupKind {
     Note { glyph: char, title: String, detail: String },
     /// The agent is done (`ok`), or has stopped, and how its answer begins.
     Agent { ok: bool, detail: String },
+    /// The agent asks whether it may do something, with buttons to answer.
+    Ask(Box<crate::agent::ask::Question>),
 }
 
 const ERROR_MS: u64 = 5000;
@@ -43,6 +45,10 @@ const TIMER_MS: u64 = 8000;
 const REMINDER_MS: u64 = 12_000;
 const LONG_MS: u64 = 3000;
 const AGENT_MS: u64 = 5000;
+/// After that the question goes on as a line on the closed island.
+const ASK_MS: u64 = 15_000;
+/// One that something else came before has at least this much left.
+const ASK_LEAST_MS: u64 = 5000;
 
 impl PopupKind {
     /// How long this kind shows; `configured` is `popups.duration_ms`.
@@ -53,6 +59,7 @@ impl PopupKind {
             PopupKind::Reminder { .. } => REMINDER_MS,
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } => LONG_MS,
             PopupKind::Agent { .. } => AGENT_MS,
+            PopupKind::Ask(_) => ASK_MS,
             _ => configured,
         }
     }
@@ -64,6 +71,7 @@ impl PopupKind {
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } | PopupKind::Agent { .. } => {
                 SizeClass::Popup
             },
+            PopupKind::Ask(_) => SizeClass::Ask,
         }
     }
 
@@ -74,7 +82,7 @@ impl PopupKind {
 
     /// Waits until it can be seen, when the island is hidden or open.
     pub fn can_wait(&self) -> bool {
-        matches!(self, PopupKind::Reminder { .. })
+        matches!(self, PopupKind::Reminder { .. } | PopupKind::Ask(_))
     }
 
     /// `other` takes its place; two reminders both show.
@@ -95,6 +103,12 @@ pub struct PopupQueue {
 impl PopupQueue {
     pub fn push(&mut self, k: PopupKind, now_ms: u64, duration_ms: u64) {
         let dur = k.duration(duration_ms);
+        // Nobody waits a quarter of a minute to see the volume.
+        if !matches!(k, PopupKind::Ask(_))
+            && let Some((ask, deadline)) = self.showing.take_if(|(cur, _)| matches!(cur, PopupKind::Ask(_)))
+        {
+            self.waiting.push_front((ask, deadline.saturating_sub(now_ms).max(ASK_LEAST_MS)));
+        }
         if let Some((cur, deadline)) = &mut self.showing {
             if cur.same_variant(&k) {
                 *cur = k;
@@ -128,10 +142,32 @@ impl PopupQueue {
         self.showing.as_ref().map(|(_, d)| *d)
     }
 
-    /// Empties it; those that hadn't shown yet and must be seen come back.
+    /// Empties it; those that hadn't shown yet and must be seen come back, and
+    /// so does a question, which has no answer yet.
     pub fn clear(&mut self) -> Vec<PopupKind> {
-        self.showing = None;
-        self.waiting.drain(..).map(|(k, _)| k).filter(PopupKind::can_wait).collect()
+        let ask = self.showing.take().map(|(k, _)| k).filter(|k| matches!(k, PopupKind::Ask(_)));
+        ask.into_iter().chain(self.waiting.drain(..).map(|(k, _)| k).filter(PopupKind::can_wait)).collect()
+    }
+
+    /// The question that shows, if one does.
+    pub fn question(&self) -> Option<&crate::agent::ask::Question> {
+        match &self.showing {
+            Some((PopupKind::Ask(q), _)) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// The pointer is on it: it stays until `until` at least.
+    pub fn hold(&mut self, until: u64) {
+        if let Some((_, deadline)) = &mut self.showing {
+            *deadline = (*deadline).max(until);
+        }
+    }
+
+    /// Takes away every question; whether one was showing.
+    pub fn drop_questions(&mut self) -> bool {
+        self.waiting.retain(|(k, _)| !matches!(k, PopupKind::Ask(_)));
+        self.showing.take_if(|(k, _)| matches!(k, PopupKind::Ask(_))).is_some()
     }
 }
 
@@ -202,6 +238,7 @@ pub fn popup_content(k: &PopupKind) -> PopupContent {
         PopupKind::Note { glyph, title, detail } => (*glyph, title.clone(), detail.clone(), None),
         PopupKind::Agent { ok: true, detail } => ('\u{E73E}', "Beres".into(), detail.clone(), None),
         PopupKind::Agent { ok: false, detail } => ('\u{E7BA}', "Berhenti".into(), detail.clone(), None),
+        PopupKind::Ask(q) => (crate::agent::ask::GLYPH_COMMAND, q.title(), q.short(), None),
     };
     let muted = matches!(k, PopupKind::Volume { muted: true, .. });
     PopupContent { glyph, title, detail, level, muted }
@@ -323,6 +360,22 @@ mod tests {
         q.push(PopupKind::Volume { level: 0.4, muted: false }, 1000, 1500);
         assert_eq!(q.current(2400), Some(&PopupKind::Volume { level: 0.4, muted: false }));
         assert_eq!(q.current(2600), None);
+    }
+
+    #[test]
+    fn a_question_makes_way_for_the_volume_and_comes_back() {
+        let ask = PopupKind::Ask(Box::new(crate::agent::ask::tests::command("npm test")));
+        let mut q = PopupQueue::default();
+        q.push(ask.clone(), 0, 1500);
+        q.push(PopupKind::Volume { level: 0.4, muted: false }, 1000, 1500);
+        assert!(q.question().is_none());
+        assert_eq!(q.current(2600), Some(&ask));
+        // It has the rest of its time, and more while the pointer is on it.
+        q.hold(20_000);
+        assert_eq!(q.current(19_000), Some(&ask));
+        assert_eq!(q.clear(), std::slice::from_ref(&ask));
+        q.push(ask, 0, 1500);
+        assert!(q.drop_questions() && !q.drop_questions() && q.current(1).is_none());
     }
 
     #[test]

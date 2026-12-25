@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FOR
 use windows::core::w;
 
 use super::agy;
+use super::ask::Asked;
 use super::files::Attached;
 use super::models::Engine;
 use super::stream::{self, Update};
@@ -29,6 +30,9 @@ use crate::tools::libre::Job;
 const CHANGES: &str = "Edit,Write,NotebookEdit,Bash,PowerShell";
 /// Not for a member: helpers of its own would be work nobody counts or shows.
 const HELPERS: &str = "Agent,Task,Workflow,ScheduleWakeup";
+/// Not for anybody: questions with answers to pick from, and going into a plan
+/// and out of it. It asks in its answer, and the plan is the answer.
+const DIALOGS: &str = "AskUserQuestion,EnterPlanMode,ExitPlanMode";
 /// Of what it complains about, this much is kept.
 const MOST_ERRORS: u64 = 4000;
 
@@ -39,6 +43,9 @@ pub enum News {
     Ended { run: u64, why: String },
     /// A member of the team of `run` gets on with its task, the `call`th.
     Crew { run: u64, call: u64, what: Crew },
+    /// Somebody in `run` wants to be allowed something, or no longer waits for it.
+    Asks { run: u64, asked: Asked },
+    Unasked { run: u64, id: u64 },
     /// A folder was picked in Windows' dialog.
     Folder(PathBuf),
     /// Files were.
@@ -52,7 +59,12 @@ pub enum News {
 /// What it may do with the files of the folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leave {
+    /// Files right away; the user is asked about commands.
     Edit,
+    /// The user is asked about both.
+    Ask,
+    /// Claude Code looks itself at what may be done without asking.
+    Auto,
     /// Only makes a plan, and changes nothing.
     Plan,
     /// Does its task, and changes nothing.
@@ -73,8 +85,11 @@ pub struct Task {
     pub leave: Leave,
     /// The conversation to go on with.
     pub resume: Option<String>,
-    /// The way to its team's desk, for one that leads.
+    /// The way to the desk where it asks, and which hands out work when it `leads`.
     pub desk: Option<PathBuf>,
+    pub leads: bool,
+    /// Settings for this run alone, in a file.
+    pub rules: Option<PathBuf>,
     /// One of a team: works by itself, with none of the user's other tools.
     pub member: bool,
 }
@@ -134,8 +149,15 @@ fn arguments(t: &Task) -> Vec<&str> {
             // This one takes all that follows up to the next flag.
             a.extend(files.iter().flat_map(|d| ["--add-dir", d]));
             if let Some(desk) = t.desk.as_deref().and_then(|d| d.to_str()) {
-                a.extend(["--mcp-config", desk, "--allowedTools", team::TOOL]);
+                a.extend(["--mcp-config", desk, "--permission-prompt-tool", team::ASKING]);
+                if t.leads {
+                    a.extend(["--allowedTools", team::TOOL]);
+                }
             }
+            if let Some(rules) = t.rules.as_deref().and_then(|d| d.to_str()) {
+                a.extend(["--settings", rules]);
+            }
+            a.extend(["--disallowedTools", DIALOGS]);
             if t.member {
                 a.extend(["--strict-mcp-config", "--disallowedTools", HELPERS]);
             }
@@ -145,7 +167,8 @@ fn arguments(t: &Task) -> Vec<&str> {
             a.extend(["--permission-mode", match t.leave {
                 Leave::Edit => "acceptEdits",
                 Leave::Plan => "plan",
-                Leave::Read => "default",
+                Leave::Auto => "auto",
+                Leave::Ask | Leave::Read => "default",
             }]);
             a.extend(model.iter().flat_map(|m| ["--model", m]));
             a.extend(Some(t.effort.as_str()).filter(|e| plain(e)).iter().flat_map(|e| ["--effort", e]));
@@ -154,7 +177,8 @@ fn arguments(t: &Task) -> Vec<&str> {
         Engine::Agy => {
             // Its shared server would end with our job, under other sessions.
             a = vec!["--output-format", "stream-json", "--input-format", "stream-json", "--no-server", "--settings", agy::SETTINGS];
-            a.extend(["--mode", if t.leave == Leave::Edit { "accept-edits" } else { "plan" }]);
+            // It can't ask: what it would have to ask about, it doesn't do.
+            a.extend(["--mode", if matches!(t.leave, Leave::Edit | Leave::Auto) { "accept-edits" } else { "plan" }]);
             a.extend(files.iter().flat_map(|d| ["--add-dir", d]));
             a.extend(model.iter().flat_map(|m| ["--model", m]));
             a.extend(resume.iter().flat_map(|id| ["--conversation", id]));
@@ -196,7 +220,7 @@ pub(super) fn work(task: Task, hold: &Mutex<Hold>, say: &mut dyn FnMut(Update)) 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW.0)
-        // The team may take its time (ms).
+        // The team may take its time, and so may the user (ms).
         .env("MCP_TOOL_TIMEOUT", "7200000")
         .spawn()
         .map_err(|e| says(&e))?;
@@ -293,19 +317,19 @@ mod tests {
     use super::*;
 
     fn task(model: &str, resume: Option<&str>) -> Task {
-        Task { engine: Engine::Claude, prompt: "\" & del".into(), folder: PathBuf::new(), files: None, model: model.into(), effort: String::new(), leave: Leave::Plan, resume: resume.map(String::from), desk: None, member: false }
+        Task { engine: Engine::Claude, prompt: "\" & del".into(), folder: PathBuf::new(), files: None, model: model.into(), effort: String::new(), leave: Leave::Plan, resume: resume.map(String::from), desk: None, leads: false, rules: None, member: false }
     }
 
     #[test]
     fn the_task_is_never_on_the_command_line() {
         let t = task("opus", Some("c323468c-3d27"));
-        assert_eq!(arguments(&t).join(" "), "-p --output-format stream-json --verbose --include-partial-messages --permission-mode plan --model opus --resume c323468c-3d27");
+        assert_eq!(arguments(&t).join(" "), "-p --output-format stream-json --verbose --include-partial-messages --disallowedTools AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode plan --model opus --resume c323468c-3d27");
         let t = Task { effort: "xhigh".into(), leave: Leave::Edit, ..task("opus", None) };
         assert!(arguments(&t).join(" ").ends_with("--permission-mode acceptEdits --model opus --effort xhigh"));
         assert!(!arguments(&task("", None)).contains(&"--model"));
         // The flag for the files takes more than one folder: another flag has to end it.
         let with = Task { files: Some(r"C:\a b".into()), ..task("", None) };
-        assert!(arguments(&with).join("|").contains(r"--add-dir|C:\a b|--permission-mode|plan"));
+        assert!(arguments(&with).join("|").contains(r"--add-dir|C:\a b|--disallowedTools|"));
         for odd in ["", "a b", "--help", "x&y"] {
             assert!(!arguments(&task("", Some(odd))).contains(&"--resume"), "{odd}");
             assert!(!arguments(&task(odd, None)).contains(&"--model"), "{odd}");
@@ -320,8 +344,10 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains("skip-permissions") || x.contains("& del")));
         assert!(a.join("|").ends_with(r"--mode|plan|--add-dir|C:\bag|--model|gemini-4-hydrogen-low|--conversation|507642bd-b794|-p|"));
         assert!(arguments(&Task { leave: Leave::Read, ..t }).join("|").contains("--mode|plan"));
-        let t = Task { engine: Engine::Agy, leave: Leave::Edit, ..task("x", None) };
-        assert!(arguments(&t).join("|").contains("--mode|accept-edits"));
+        for (leave, mode) in [(Leave::Edit, "accept-edits"), (Leave::Auto, "accept-edits"), (Leave::Ask, "plan"), (Leave::Plan, "plan")] {
+            let t = Task { engine: Engine::Agy, leave, ..task("x", None) };
+            assert!(arguments(&t).join("|").contains(&format!("--mode|{mode}|")), "{leave:?}");
+        }
     }
 
     #[test]
@@ -329,8 +355,18 @@ mod tests {
         let t = Task { leave: Leave::Read, member: true, ..task("haiku", None) };
         assert!(arguments(&t).join("|").contains("--strict-mcp-config|--disallowedTools|Agent,Task,Workflow,ScheduleWakeup|--disallowedTools|Edit,Write,NotebookEdit,Bash,PowerShell|--permission-mode|default"));
         // The lead knows the way to its team, and the token is not on the command line.
-        let t = Task { desk: Some(r"C:\d\tim.json".into()), leave: Leave::Edit, ..task("opus", None) };
-        assert!(arguments(&t).join("|").contains(r"--mcp-config|C:\d\tim.json|--allowedTools|mcp__tim__kerjakan|--permission-mode|acceptEdits"));
+        let t = Task { desk: Some(r"C:\d\tim.json".into()), leads: true, leave: Leave::Edit, ..task("opus", None) };
+        assert!(arguments(&t).join("|").contains(r"--mcp-config|C:\d\tim.json|--permission-prompt-tool|mcp__tim__izin|--allowedTools|mcp__tim__kerjakan|"));
+    }
+
+    #[test]
+    fn each_mode_is_claude_codes_own_and_none_skips_the_questions() {
+        for (leave, mode) in [(Leave::Edit, "acceptEdits"), (Leave::Ask, "default"), (Leave::Auto, "auto"), (Leave::Plan, "plan")] {
+            let t = Task { desk: Some("d".into()), rules: Some("r".into()), leave, ..task("opus", None) };
+            let a = arguments(&t).join("|");
+            assert!(a.contains(&format!("--permission-mode|{mode}|")) && a.contains("--permission-prompt-tool|mcp__tim__izin|--settings|r|"), "{a}");
+            assert!(!a.contains("kerjakan") && !a.contains("skip-permissions") && !a.contains("bypass"), "{a}");
+        }
     }
 
     #[test]
@@ -351,7 +387,7 @@ mod tests {
             prompt = format!("{prompt}\n\n{}", crate::agent::files::mention(&a.copy.unwrap()));
         }
         let files = Some(bag.path().to_path_buf()).filter(|d| d.is_dir());
-        let t = Task { prompt, folder: std::env::temp_dir(), files, engine, model: agy.unwrap_or("haiku".into()), effort: String::new(), leave: Leave::Plan, resume: std::env::var("NP_RESUME").ok(), desk: None, member: false };
+        let t = Task { prompt, folder: std::env::temp_dir(), files, engine, model: agy.unwrap_or("haiku".into()), effort: String::new(), leave: Leave::Plan, resume: std::env::var("NP_RESUME").ok(), desk: None, leads: false, rules: None, member: false };
         let _run = start(1, t, tx);
         for e in rx {
             println!("{e:?}");

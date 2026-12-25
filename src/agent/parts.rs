@@ -338,13 +338,13 @@ pub fn summary(steps: &[&Step]) -> (String, String) {
     let mut letters = said.chars();
     let said = letters.next().map_or(String::new(), |c| c.to_uppercase().chain(letters).collect());
     let count = |state: State| steps.iter().filter(|s| s.state == state).count();
-    let wrong = match (count(State::Refused), count(State::Failed)) {
-        (0, 0) => String::new(),
-        (0, f) => format!("{f} gagal"),
-        (r, 0) => format!("{r} butuh izin"),
-        (r, f) => format!("{r} butuh izin, {f} gagal"),
-    };
-    (said, wrong)
+    let wrong: Vec<String> = [(State::Refused, "butuh izin"), (State::Declined, "lu tolak"), (State::Failed, "gagal")]
+        .into_iter()
+        .map(|(state, words)| (count(state), words))
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, words)| format!("{n} {words}"))
+        .collect();
+    (said, wrong.join(", "))
 }
 
 /// One step on a line: what it does, with what, and how it went at the right.
@@ -367,6 +367,7 @@ pub fn draw_step(p: &mut Painter, r: RectF, s: &Step) {
     };
     match s.state {
         State::Refused => right(p, "Butuh izin", ORANGE),
+        State::Declined => right(p, "Lu tolak", ORANGE),
         State::Failed => right(p, "Gagal", RED),
         State::Running if s.kind == Kind::Command => right(p, "berjalan", theme.subtext),
         _ => {}
@@ -416,9 +417,12 @@ pub fn draw_live(p: &mut Painter, r: RectF, l: &Live, theme: &Theme) {
         p.text(&d.count, r, &st);
         r.w -= w + 8.0;
     }
+    if d.asks {
+        p.icon(super::ask::GLYPH_COMMAND, RectF { x: r.x - 28.0, w: 20.0, ..r }, 15.0, ORANGE);
+    }
     let st = TextStyle { size: 13.0, weight: 600, color: theme.text, ..TextStyle::default() };
     let w = (p.text_width(&l.title, &st).ceil() + 1.0).min(r.w);
-    p.text(&l.title, RectF { w, ..r }, &st);
+    p.text(&l.title, RectF { w, ..r }, &TextStyle { color: if d.asks { ORANGE } else { theme.text }, ..st });
     let mut end = r.x + r.w;
     for (sign, n, c) in [("-", d.removed, RED), ("+", d.added, GREEN)] {
         if n > 0 {
@@ -445,10 +449,12 @@ mod tests {
             step(Kind::Edit, "a.rs", State::Done),
             step(Kind::Edit, "a.rs", State::Failed),
             step(Kind::Command, "cargo test", State::Refused),
+            step(Kind::Command, "cargo run", State::Declined),
         ];
         let of = |n: usize| summary(&all[..n].iter().collect::<Vec<_>>());
         assert_eq!(of(1), ("Baca 1 file".into(), String::new()));
         assert_eq!(of(5), ("Baca 2 file, edit 1 file, jalanin 1 perintah".into(), "1 butuh izin, 1 gagal".into()));
+        assert_eq!(of(6).1, "1 butuh izin, 1 lu tolak, 1 gagal");
         assert_eq!(of(0), (String::new(), String::new()));
     }
 

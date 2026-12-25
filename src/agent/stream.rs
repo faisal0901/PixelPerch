@@ -31,6 +31,8 @@ pub enum State {
     Done,
     /// It needed a permission nobody gave.
     Refused,
+    /// The user was asked, and said no.
+    Declined,
     Failed,
 }
 
@@ -81,6 +83,8 @@ pub enum Update {
     Begins,
     /// The next piece of what it writes.
     Writes(String),
+    /// Nothing looks over its commands in the mode "auto" here: they are refused.
+    NoAuto,
     /// The answer.
     Done { text: String, failed: bool },
 }
@@ -105,7 +109,7 @@ pub(super) fn short_path(path: &str, folder: &str) -> String {
 }
 
 /// `old` to `new`, without the lines both begin and end with.
-fn compare(old: &str, new: &str, out: &mut Diff) {
+pub(super) fn compare(old: &str, new: &str, out: &mut Diff) {
     let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
@@ -113,7 +117,7 @@ fn compare(old: &str, new: &str, out: &mut Diff) {
     new[start..new.len() - end].iter().for_each(|l| out.push(Mark::Added, l));
 }
 
-fn step(call: &Value, folder: &str) -> Step {
+pub(super) fn step(call: &Value, folder: &str) -> Step {
     let (name, input) = (str_of(call, "name"), &call["input"]);
     let file = || short_path(str_of(input, "file_path"), folder);
     let first_line = |key: &str| tidy(str_of(input, key).lines().next().unwrap_or_default());
@@ -204,6 +208,7 @@ pub fn read(line: &str, folder: &str) -> Vec<Update> {
     match (str_of(&v, "type"), str_of(&v, "subtype")) {
         ("system", "init") => vec![Update::Session(str_of(&v, "session_id").into())],
         ("system", "permission_denied") => vec![Update::Outcome { id: str_of(&v, "tool_use_id").into(), state: State::Refused, meta: String::new(), diff: None }],
+        ("system", "informational") if str_of(&v, "tag").starts_with("auto_mode_no") => vec![Update::NoAuto],
         ("stream_event", _) => piece(&v).into_iter().collect(),
         ("assistant", _) => parts().filter(|p| p["type"] == "tool_use").map(|p| Update::Step(step(p, folder))).collect(),
         ("user", _) => parts().filter(|p| p["type"] == "tool_result").map(|p| outcome(p, &v["tool_use_result"])).collect(),
@@ -225,7 +230,7 @@ pub fn apply(steps: &mut Vec<Step>, u: Update) -> bool {
         Update::Outcome { id, state, meta, diff } => {
             let Some(s) = steps.iter_mut().rev().find(|s| s.id == id) else { return false };
             // The refusal comes first, then an answer that calls it an error.
-            if s.state != State::Refused {
+            if !matches!(s.state, State::Refused | State::Declined) {
                 s.state = state;
             }
             if !meta.is_empty() {
@@ -236,7 +241,7 @@ pub fn apply(steps: &mut Vec<Step>, u: Update) -> bool {
             }
             true
         }
-        Update::Session(_) | Update::Begins | Update::Writes(_) | Update::Done { .. } => false,
+        Update::Session(_) | Update::Begins | Update::Writes(_) | Update::NoAuto | Update::Done { .. } => false,
     }
 }
 

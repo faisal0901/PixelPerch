@@ -70,14 +70,27 @@ agent at work goes before music (`panels::live_of`), never as the thin line, and
 Windows turns its logo (`set_spinner`). A new look is drawn up on the owner's
 design canvas first. Its words are Indonesian
 only, not in `i18n`.
-With "Orchestrator" picked, Claude leads a team (`team.rs`): the lead gets one
-tool, `kerjakan`, from a small MCP server on 127.0.0.1 (`Desk`) that answers
-only to a token made for that run, kept in a file and never on a command line.
+Each run of Claude Code has a small MCP server on 127.0.0.1 (`Desk` in
+`team.rs`) that answers only to a token made for that run, kept in a file and
+never on a command line. Its tool `izin` is where Claude Code asks before it does
+something (`--permission-prompt-tool`): `ask.rs` reads the question, says when a
+command can't be undone (`danger`, a list and no guarantee), and writes the
+answer; the card is in `panel/ask_card.rs`, and on the closed island a popup of
+its own size (`SizeClass::Ask`, `sync_question` in `app.rs`). What can't be seen
+whole can't be allowed. "Selama chat ini" is kept by us (`Allowed`), as each
+message is a run of its own; "Selalu di folder ini" is a rule Claude Code writes
+into the folder's `.claude/settings.local.json`. The modes are Claude Code's own;
+`acceptEdits` by itself runs `rm` in the folder without asking, so `DELETES`
+makes it ask. `agy` can't ask at all. `live_questions` tries the answers,
+`live_question_on_the_closed_island` the card.
+With "Orchestrator" picked, Claude leads a team: the lead gets one more tool from
+the desk, `kerjakan`.
 Each task is a run of its own (`run::work`), the tasks of one call at the same
 time, and all of them end with the desk. Only Opus or Sonnet may lead
 (`Team::lead`): Google's terms don't allow a Gemini to be driven the other way
-round. A member can't run commands or start helpers; one that only reads can't
-change files either (`HELPERS` and `CHANGES` in `run.rs`). `live_team` shows a
+round. A member can't start helpers; one that only reads can't change files or
+run commands, and the others ask the user at the desk too (`HELPERS` and
+`CHANGES` in `run.rs`). `live_team` shows a
 whole team at work, and with NP_STOP that nothing is left running. The fork looks for no updates (`FORK` in `update/mod.rs`).
 
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,

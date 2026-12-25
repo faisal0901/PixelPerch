@@ -65,6 +65,8 @@ const TIMER_TICK: usize = 4;
 /// can finish writing (reading at once makes its write fail).
 const TIMER_CLIP: usize = 5;
 const CLIP_SETTLE_MS: u32 = 150;
+/// A question stays so long after the pointer was last on it.
+const ASK_HOLD_MS: u64 = 3000;
 /// Windows' volume popup can come a little after ours.
 const OSD_AWAY_MS: u64 = 2500;
 /// The idle island's clock moves on.
@@ -221,6 +223,8 @@ pub struct App {
     popups: PopupQueue,
     /// Popups that wait until the island can show them.
     waiting: Vec<PopupKind>,
+    /// The question an agent waits with, by its number.
+    asked: Option<u64>,
     audio: Option<AudioWatch>,
     bluetooth: Option<BluetoothWatch>,
     /// Wi-Fi networks joined and left, while their popup is on (#74).
@@ -442,7 +446,7 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
 fn tab_on_open(popup: Option<&PopupKind>, ids: &[PanelId], active: usize) -> usize {
     match popup {
         Some(PopupKind::Notification { .. }) => ids.iter().position(|i| *i == PanelId::Notifications).unwrap_or(active),
-        Some(PopupKind::Agent { .. }) => ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(active),
+        Some(PopupKind::Agent { .. } | PopupKind::Ask(_)) => ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(active),
         _ => active,
     }
 }
@@ -556,6 +560,7 @@ impl App {
             half_char: None,
             ime_typed: String::new(),
             popups: PopupQueue::default(),
+            asked: None,
             waiting: Vec::new(),
             audio: None,
             bluetooth: None,
@@ -855,6 +860,43 @@ impl App {
         self.show_current_popup();
     }
 
+    /// An agent's question comes out of the closed island, and goes once it has
+    /// its answer, wherever that was given.
+    fn sync_question(&mut self) {
+        let now = self.panels.iter().find_map(|p| p.question());
+        let id = now.as_ref().map(|q| q.id);
+        if self.asked == id {
+            return;
+        }
+        self.asked = id;
+        self.waiting.retain(|k| !matches!(k, PopupKind::Ask(_)));
+        let showed = self.popups.drop_questions();
+        // In its own tab it stands in the chat.
+        let there = self.size == SizeClass::Expanded && self.panels[self.active].id() == PanelId::Ai;
+        match now {
+            Some(q) if !there => self.push_popup(PopupKind::Ask(Box::new(q))),
+            _ if showed => {
+                // Answered there: the island doesn't open under the pointer.
+                self.dwell.block_until_leave();
+                self.show_current_popup();
+            }
+            _ => {}
+        }
+    }
+
+    /// A click on the question's card: one of its buttons, or into the chat.
+    fn answer_popup(&mut self, x: f32, y: f32) {
+        use crate::agent::ask::Say;
+        use crate::agent::panel::AgentAction;
+        let action = hit_test(&self.hits, x, y).map(|h| h.action.clone());
+        let opens = !matches!(action, Some(Action::Agent(AgentAction::Answer(_, Say::Once | Say::No))));
+        if let (Some(a), Some(i)) = (&action, self.panels.iter().position(|p| p.id() == PanelId::Ai)) {
+            let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd: self.tx.hwnd(), dev: &self.dev };
+            self.panels[i].on_action(a, &mut ctx);
+        }
+        if opens { self.open_from_closed() } else { self.sync_question() }
+    }
+
     /// The island can be seen again, closed: what has waited for that.
     fn show_waiting(&mut self) {
         for k in std::mem::take(&mut self.waiting) {
@@ -872,7 +914,8 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
             }
             if self.size.is_popup() {
-                if opens_on_hover(self.cfg.current.island.open_on) && self.cursor_inside() {
+                let answered = self.size == SizeClass::Ask;
+                if !answered && opens_on_hover(self.cfg.current.island.open_on) && self.cursor_inside() {
                     self.expand();
                 } else {
                     self.close_popup();
@@ -1053,7 +1096,7 @@ impl App {
         } else if !allow_region {
             true
         } else if self.size.is_popup() {
-            app_of_popup(self.popups.current(Self::now_ms())).is_none()
+            self.popups.question().is_none() && app_of_popup(self.popups.current(Self::now_ms())).is_none()
         } else {
             closed_click_through(self.cfg.current.island.open_on, false, self.idle_hidden())
         };
@@ -1126,11 +1169,15 @@ impl App {
                     let dot = panels.iter().find_map(|p| p.strip_indicator());
                     draw_idle(p, full, &theme, date, dot, panels.iter().find_map(|p| p.countdown()), clock_scale);
                 }
-                SizeClass::Level | SizeClass::Popup if popup_kind.is_some() => {
-                    if let Some(k) = &popup_kind {
-                        popup::draw(p, full, k);
+                SizeClass::Level | SizeClass::Popup | SizeClass::Ask if popup_kind.is_some() => match &popup_kind {
+                    Some(PopupKind::Ask(q)) => {
+                        p.keep_shapes();
+                        crate::agent::ask::draw_popup(p, full, q, &mut hits);
+                        shapes = p.take_shapes();
                     }
-                }
+                    Some(k) => popup::draw(p, full, k),
+                    None => {}
+                },
                 SizeClass::Collapsed | SizeClass::Music if live.is_some() => {
                     if let Some(l) = &live {
                         let r = RectF { x: full.x + LIVE_PAD, y: (full.h - LIVE_ART) / 2.0, w: LIVE_ART, h: LIVE_ART };
@@ -1155,7 +1202,7 @@ impl App {
                     }
                 }
                 // A popup on its way out has nothing left to show.
-                SizeClass::Level | SizeClass::Popup => {}
+                SizeClass::Level | SizeClass::Popup | SizeClass::Ask => {}
                 SizeClass::Collapsed | SizeClass::Music => {
                     let indicators: Vec<_> = panels.iter().filter_map(|p| p.strip_indicator()).collect();
                     let widths: Vec<f32> = indicators.iter().map(|i| indicator_width(p, i, 16.0).max(16.0)).collect();
@@ -1278,7 +1325,7 @@ impl App {
     /// Lights what the pointer is over (or puts the light out), from the hit
     /// regions of the last drawing.
     fn apply_hover(&mut self) {
-        if self.size != SizeClass::Expanded {
+        if !matches!(self.size, SizeClass::Expanded | SizeClass::Ask) {
             self.hover.set_pointer(None);
         }
         let (cw, ch) = island_size_dip(&self.cfg.current.island, self.size);
@@ -1404,12 +1451,17 @@ impl App {
         for k in popups {
             self.push_popup(k);
         }
+        self.sync_question();
     }
 
     fn open_from_closed(&mut self) {
         self.pick_first_tab();
         let ids: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         self.active = tab_on_open(self.popups.current(Self::now_ms()), &ids, self.active);
+        if self.asked.is_some() {
+            // It says so on the closed island: that is what is looked for.
+            self.active = ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(self.active);
+        }
         self.expand();
     }
 
@@ -1440,6 +1492,11 @@ impl App {
         self.held_until = None;
         if self.size != SizeClass::Expanded {
             return;
+        }
+        self.sync_question();
+        if self.panels[self.active].id() == PanelId::Ai {
+            // Seen in the chat and left for later: the line stays, the card doesn't come again.
+            self.waiting.retain(|k| !matches!(k, PopupKind::Ask(_)));
         }
         self.end_tab_drag();
         self.dragging = None;
@@ -2035,6 +2092,13 @@ impl App {
             }
             return;
         }
+        if self.popups.question().is_some() {
+            // Its buttons are there to be pressed: it stays below the pointer.
+            if inside {
+                self.popups.hold(now + ASK_HOLD_MS);
+            }
+            return;
+        }
         if opens_on_hover(self.cfg.current.island.open_on) && self.dwell.update(inside, now, delay) {
             self.open_from_closed();
             return;
@@ -2608,7 +2672,7 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd()), TIMER_COLLAPSE);
                 }
                 self.track_leave();
-                if self.size == SizeClass::Expanded && !touch::from_finger() {
+                if matches!(self.size, SizeClass::Expanded | SizeClass::Ask) && !touch::from_finger() {
                     let (x, y) = self.dip_from_lparam(lparam);
                     self.hover.set_pointer(Some((x, y)));
                     self.apply_hover();
@@ -2661,6 +2725,13 @@ impl App {
                     self.brightness_primed = true;
                 }
                 Some(LRESULT(1))
+            }
+            WM_LBUTTONUP if self.popups.question().is_some() && self.size == SizeClass::Ask => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                if !self.shrinking {
+                    self.answer_popup(x, y);
+                }
+                Some(LRESULT(0))
             }
             WM_LBUTTONUP if self.size.is_popup() => {
                 if let Some((id, name)) = app_of_popup(self.popups.current(Self::now_ms())) {
@@ -3085,6 +3156,106 @@ mod tests {
         wait(1500);
         take("z-chat");
         assert!(seen.contains("popup"), "{seen:?}");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Two questions of an agent on the closed island: the first is allowed on
+    /// the card, the second is left alone until it is a line, then opened and
+    /// refused in the chat. Pictures of the screen go to NP_SHOTS. Claude Code
+    /// is asked for real, unless its address is set to another, and has to want
+    /// two commands; who does it stands in data\\agent.json beside the test program.
+    #[test]
+    #[ignore = "opens an island, starts Claude Code and takes pictures of the screen"]
+    fn live_question_on_the_closed_island() {
+        use crate::agent::ask::Say;
+        use crate::agent::panel::AgentAction;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WS_EX_TRANSPARENT};
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key) = Default::default();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        let until = |most: u64, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(most);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        };
+        let wait = |ms| { let _ = until(ms, &|| false); };
+        let take = |name: &str| {
+            let r = app().target_rect;
+            let shot = tools::capture::grab(RectI { left: r.left - 12, top: r.top, right: r.right + 12, bottom: r.bottom + 12 }).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("ask-live-{name}-{}x{}.raw", r.width() + 24, r.height() + 12)), shot.px).unwrap();
+            }
+        };
+        let click = |say: Say| {
+            let hit = app().hits.iter().find(|h| matches!(h.action, Action::Agent(AgentAction::Answer(_, s)) if s == say)).unwrap_or_else(|| panic!("no {say:?}: {:?}", app().hits)).rect;
+            let (region, s) = (island_region(app().target_rect, app().window_rect), app().monitor.scale);
+            let (x, y) = (region.left + ((hit.x + hit.w / 2.0) * s) as i32, region.top + ((hit.y + hit.h / 2.0) * s) as i32);
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                unsafe { SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize))) };
+            }
+        };
+        let ai = |app: &App| app.panels.iter().position(|p| p.id() == PanelId::Ai).unwrap();
+        wait(1000);
+        // Written into the tab without taking the keyboard: nobody clicks.
+        let i = ai(app());
+        app().active = i;
+        app().with_active(|p, ctx| {
+            p.on_open(ctx);
+            p.on_action(&Action::Agent(AgentAction::Say(std::env::var("NP_ASK").unwrap_or("kerjain".into()))), ctx);
+        });
+        let front = unsafe { GetForegroundWindow() };
+        assert!(until(20_000, &|| app().size == SizeClass::Ask), "no card came");
+        wait(900);
+        take("1-card");
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "the card took the keyboard");
+        assert_eq!(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0, 0, "clicks go through the card");
+        let first = app().asked;
+        click(Say::Once);
+        assert!(until(10_000, &|| app().asked.is_some() && app().asked != first), "the first was not answered");
+        assert!(until(3000, &|| app().size == SizeClass::Ask));
+        wait(900);
+        take("2-next");
+        // Left alone it goes on as a line, and Claude still waits.
+        assert!(until(25_000, &|| app().size == SizeClass::Music), "{:?}", app().size);
+        wait(900);
+        take("3-line");
+        assert!(app().asked.is_some());
+        app().active = 0;
+        app().open_from_closed();
+        app().held_until = Some(u64::MAX);
+        wait(1200);
+        take("4-chat");
+        assert_eq!(app().active, ai(app()));
+        click(Say::Why);
+        wait(300);
+        take("5-why");
+        click(Say::No);
+        assert!(app().panels[ai(app())].question().is_none());
+        assert!(until(10_000, &|| app().panels[ai(app())].live().is_none()), "it goes on without an end");
+        wait(900);
+        take("6-end");
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }

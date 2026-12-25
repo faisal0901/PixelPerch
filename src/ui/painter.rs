@@ -359,7 +359,8 @@ impl Painter<'_> {
     pub fn lines(&self, s: &str, w: f32, st: &TextStyle) -> Option<IDWriteTextLayout> {
         // These are placed by their start, which mirrored is on the right.
         let align = if self.mirror.is_some() { Align::Right } else { Align::Left };
-        let f = self.format(st.size, st.weight, Family::Text, align, false, right_to_left(s))?;
+        let family = if st.mono { Family::Mono } else { Family::Text };
+        let f = self.format(st.size, st.weight, family, align, false, right_to_left(s))?;
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let layout = self.dwrite.CreateTextLayout(&wide, &f, w, 0.0).ok()?;

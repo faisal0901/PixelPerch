@@ -2,6 +2,7 @@
 //! write in always at the bottom. What there is to pick (files, the folder, the
 //! model, how free the agent is) opens above the box.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_S
 
 use super::files::{self, Attached, Bag, Source};
 use super::agy::Model;
+use super::ask::{Allowed, Answer, Asked, GLYPH_COMMAND, Question, Say};
 use super::markdown;
 use super::models::{self, Engine, Level, Line, Pick};
 use super::parts::{COLORS, GLYPH_TEAM, draw_faces, APART, Bubble, CLAY, CODE_H, Chip, GREEN, Message, ORANGE, OVER, SAID, STEP_H, TILE_H, draw_code, draw_step, draw_tiles, faint, measure, raised, summary};
@@ -34,11 +36,28 @@ use crate::ui::hover::animations_on;
 use crate::ui::painter::{Align, Painter, TextStyle};
 use crate::ui::textbox::TextBox;
 
+mod ask_card;
 mod team_pages;
+use ask_card::Stage;
 use team_pages::Work;
 
-/// How free the agent is: (as it is kept, its name).
-const MODES: [(&str, &str); 2] = [("acceptEdits", "Boleh edit"), ("plan", "Rencana dulu")];
+/// How free the agent is.
+struct Mode {
+    /// As it is kept.
+    id: &'static str,
+    name: &'static str,
+    about: &'static str,
+    /// What it comes down to for a Gemini, which can't ask.
+    gemini: &'static str,
+}
+
+const MODES: [Mode; 4] = [
+    Mode { id: "ask", name: "Tanya dulu", about: "Edit file dan perintah nanya dulu", gemini: "Gemini nggak bisa nanya: cuma baca" },
+    Mode { id: "auto", name: "Auto", about: "Claude nimbang mana yang aman", gemini: "Edit langsung, perintah ditolak" },
+    Mode { id: "plan", name: "Rencana dulu", about: "Cuma baca, lalu kasih rencana", gemini: "Cuma baca, lalu kasih rencana" },
+    Mode { id: USUAL, name: "Terima edit", about: "Edit langsung, perintah nanya dulu", gemini: "Edit langsung, perintah ditolak" },
+];
+const USUAL: &str = "acceptEdits";
 /// What Antigravity offers is asked again after so long.
 const OFFER_MS: u64 = 10 * 60_000;
 const MOST_FOLDERS: usize = 8;
@@ -68,6 +87,7 @@ const FADE_H: f32 = 16.0;
 /// A list above the box: its rows, and how many are seen at once.
 const ROW_H: f32 = 34.0;
 const ROWS_SEEN: usize = 5;
+const MENU_W: f32 = 236.0;
 /// The list of models, what stands beside it, and their rows.
 const MODELS_W: f32 = 274.0;
 const LEVELS_W: f32 = 216.0;
@@ -104,6 +124,7 @@ const GLYPH_FOLDER: char = '\u{E8B7}';
 const GLYPH_PHOTO: char = '\u{E91B}';
 const GLYPH_PEN: char = '\u{E70F}';
 const GLYPH_PLAN: char = '\u{E8FD}';
+const GLYPH_ASK: char = '\u{E897}';
 const GLYPH_MODEL: char = '\u{E945}';
 const GLYPH_ADD: char = '\u{E710}';
 const GLYPH_CODE: char = '\u{E943}';
@@ -126,7 +147,11 @@ pub enum AgentAction {
     /// Picks files to go along, and leaves one out again.
     Attach,
     Detach(u64),
+    /// Opens the modes, and picks one of them.
     Mode,
+    Pick(usize),
+    /// A button on the card of question so and so.
+    Answer(u64, Say),
     Send,
     Stop,
     /// Shows or hides the finished steps of a row.
@@ -147,6 +172,9 @@ pub enum AgentAction {
     Back,
     /// Beside the rows of what is open.
     Nothing,
+    /// Sends these words, for a test that has no keyboard.
+    #[cfg(test)]
+    Say(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -217,6 +245,8 @@ pub struct AgentPanel {
     /// The model whose efforts stand beside the list, and where.
     side: Option<usize>,
     side_at: RectF,
+    /// The modes stand beside the menu.
+    modes: bool,
     /// Whether Antigravity is on this PC, when it was asked what it offers, and
     /// what there is to say about that.
     has_agy: bool,
@@ -237,6 +267,21 @@ pub struct AgentPanel {
     /// Where the team gets its tasks, while the lead works.
     desk: Option<Desk>,
     works: Vec<Work>,
+    /// What Claude and its members want to be allowed, the oldest first; when
+    /// that one came up, how far it has come in, what it asks for, what is typed
+    /// to go with a refusal, and where; how far its command is scrolled.
+    asks: VecDeque<Asked>,
+    asked_at: u64,
+    ask_in: f32,
+    stage: Stage,
+    why: Field,
+    why_at: RectF,
+    ask_at: RectF,
+    ask_scroll: f32,
+    ask_most: f32,
+    allowed: Allowed,
+    /// Where the pointer was before the wheel turned.
+    pointer: (f32, f32),
     /// The page before the team's.
     before: Page,
     /// What is typed about a member, and where.
@@ -385,7 +430,25 @@ impl AgentPanel {
     }
 
     fn mode(&self) -> usize {
-        MODES.iter().position(|m| m.0 == self.kept.mode).unwrap_or(0)
+        let at = |id: &str| MODES.iter().position(|m| m.id == id);
+        at(&self.kept.mode).or_else(|| at(USUAL)).unwrap_or(0)
+    }
+
+    fn pick_mode(&mut self, i: usize) {
+        self.kept.mode = MODES[i.min(MODES.len() - 1)].id.into();
+        self.allowed.edits = false;
+        self.keep();
+        self.pop = None;
+    }
+
+    /// What a run may do now.
+    fn leave(&self) -> Leave {
+        match MODES[self.mode()].id {
+            "ask" if !self.allowed.edits => Leave::Ask,
+            "auto" => Leave::Auto,
+            "plan" => Leave::Plan,
+            _ => Leave::Edit,
+        }
     }
 
     fn vibe(&self) -> &'static str {
@@ -402,6 +465,8 @@ impl AgentPanel {
         self.unfolded.clear();
         self.took.clear();
         self.waiting.clear();
+        self.asks.clear();
+        self.allowed = Allowed::default();
         self.busy = false;
         self.open = false;
         self.reveal = None;
@@ -462,6 +527,8 @@ impl AgentPanel {
         self.popped = 0.0;
         self.pop_scroll = 0.0;
         self.side = None;
+        self.side_at = RectF::default();
+        self.modes = false;
         if what == Pop::Model {
             // The one in use is in sight, with its efforts.
             let (lines, now) = (self.models(), self.picked());
@@ -513,18 +580,21 @@ impl AgentPanel {
         let files = self.bag.as_ref().map(|b| b.path().to_path_buf()).filter(|d| d.is_dir());
         let Pick { engine, model, effort } = self.picked();
         self.engine = engine;
-        let plan = self.mode() == 1;
-        let mut way = None;
-        if self.kept.together {
-            match Desk::open(&files_root(), self.kept.team.clone(), folder.clone(), files.clone(), plan, self.runs, tx.clone()) {
+        let leave = self.leave();
+        let team = self.kept.together.then(|| self.kept.team.clone());
+        let (mut way, mut rules, leads) = (None, None, team.is_some());
+        // A Gemini has nobody to ask, and none to lead.
+        if engine == Engine::Claude {
+            match Desk::open(&files_root(), team, folder.clone(), files.clone(), leave, self.runs, tx.clone()) {
                 Ok(desk) => {
                     way = Some(desk.config().to_path_buf());
+                    rules = desk.rules().map(Path::to_path_buf);
                     self.desk = Some(desk);
                 }
                 Err(why) => return self.finish(&why, Some(true)),
             }
         }
-        let task = Task { engine, prompt, folder, files, model, effort, leave: if plan { Leave::Plan } else { Leave::Edit }, resume: self.session.clone(), desk: way, member: false };
+        let task = Task { engine, prompt, folder, files, model, effort, leave, resume: self.session.clone(), desk: way, leads, rules, member: false };
         self.run = Some(run::start(self.runs, task, tx.clone()));
     }
 
@@ -551,8 +621,12 @@ impl AgentPanel {
         for s in self.steps.iter_mut().filter(|s| s.state == State::Running) {
             s.state = State::Failed;
         }
-        // Nobody waits for the team any more.
-        self.desk = None;
+        self.asks.clear();
+        self.why.release();
+        // Nobody waits for the team any more. Alone, it may still wake up and ask.
+        if note.is_some() || self.desk.as_ref().is_some_and(Desk::leads) {
+            self.desk = None;
+        }
         for w in self.works.iter_mut().filter(|w| w.state == State::Running) {
             (w.state, w.doing) = (State::Failed, "Dihentikan".into());
         }
@@ -602,6 +676,11 @@ impl AgentPanel {
                 self.finish(text, failed.then_some(true));
                 true
             }
+            Update::NoAuto => {
+                self.open = false;
+                self.add(Item::Note("Mode Auto nggak jalan di sini, jadi perintahnya ditolak. Ganti modenya lewat tombol +.".into(), true));
+                true
+            }
             Update::Begins => {
                 self.open = false;
                 // Something it left running may have woken it up again.
@@ -645,8 +724,11 @@ impl AgentPanel {
         match news {
             News::Said { run, update } if ours(run) => self.told(update),
             News::Crew { run, call, what } if ours(run) => self.crew(*call, what),
+            News::Asks { run, asked } if ours(run) => self.asked(asked),
+            News::Unasked { run, id } if ours(run) => self.unasked(*id),
             News::Ended { run, why } if ours(run) => {
                 self.run = None;
+                self.desk = None;
                 let was = self.busy;
                 if was {
                     let none = format!("{} berhenti tanpa jawaban.", self.engine.program());
@@ -816,14 +898,20 @@ impl AgentPanel {
         p.text(&effort, RectF { x: model.x + 16.0 + w, w: e, ..model }, &TextStyle { weight: 400, color: theme.subtext, ..st });
         p.icon(GLYPH_DOWN, RectF { x: model.x + sign + w + e + 14.0, w: 12.0, ..model }, 8.0, theme.subtext);
         hits.push(hit(model, AgentAction::Open(Pop::Model)));
-        if self.mode() == 1 {
-            // Not the usual way, so it is said; a click ends it.
+        let mode = &MODES[self.mode()];
+        if mode.id != USUAL {
+            // Not the usual way, so it is said.
             let st = TextStyle { size: 12.5, weight: 600, color: CLAY, ..TextStyle::default() };
-            let w = p.text_width(MODES[1].1, &st).ceil() + 1.0;
+            let w = p.text_width(mode.name, &st).ceil() + 1.0;
             let pill = RectF { x: model.x + model.w + 4.0, y: low.y + 2.0, w: w + 42.0, h: 28.0 };
             p.round_rect(pill, 14.0, faint(CLAY, 0x30));
-            p.icon(GLYPH_PLAN, RectF { x: pill.x + 11.0, w: 14.0, ..pill }, 12.0, CLAY);
-            p.text(MODES[1].1, RectF { x: pill.x + 30.0, w, ..pill }, &st);
+            let glyph = match mode.id {
+                "ask" => GLYPH_ASK,
+                "auto" => GLYPH_MODEL,
+                _ => GLYPH_PLAN,
+            };
+            p.icon(glyph, RectF { x: pill.x + 11.0, w: 14.0, ..pill }, 12.0, CLAY);
+            p.text(mode.name, RectF { x: pill.x + 30.0, w, ..pill }, &st);
             hits.push(hit(pill, AgentAction::Mode));
         }
         let send = RectF { x: b.x + b.w - TOOL - 8.0, ..low };
@@ -898,7 +986,7 @@ impl AgentPanel {
         [
             (GLYPH_PHOTO, "Foto atau file", "Ctrl+V".into(), AgentAction::Attach),
             second,
-            (GLYPH_PEN, "Mode", MODES[self.mode()].1.into(), AgentAction::Mode),
+            (GLYPH_PEN, "Mode", MODES[self.mode()].name.into(), AgentAction::Mode),
             (GLYPH_CODE, "Buka di VS Code", String::new(), AgentAction::Editor),
         ]
     }
@@ -921,7 +1009,7 @@ impl AgentPanel {
         let h = n.min(ROWS_SEEN) as f32 * ROW_H + 10.0;
         let bottom = r.y + r.h - TOOL - 12.0;
         let at = match what {
-            Pop::Menu => RectF { x: r.x, y: bottom - h, w: 262.0, h },
+            Pop::Menu => RectF { x: r.x, y: bottom - h, w: MENU_W, h },
             Pop::Model | Pop::Folder => RectF { x: r.x + ((r.w - 340.0) / 2.0).round(), y: r.y + ((r.h - h) / 2.0).floor(), w: 340.0, h },
         };
         self.pop_at = at;
@@ -940,7 +1028,10 @@ impl AgentPanel {
                 let line = RectF { y: row(i).y + shift, ..row(i) };
                 p.light_as(row(i), 10.0);
                 if what == Pop::Menu {
-                    let (glyph, words, value, _) = &menu[i];
+                    let (glyph, words, value, does) = &menu[i];
+                    if self.modes && *does == AgentAction::Mode {
+                        p.round_rect(line, 10.0, faint(theme.text, 0x1C));
+                    }
                     p.icon(*glyph, RectF { x: line.x + 10.0, w: 18.0, ..line }, 15.0, faint(theme.text, 0xC8));
                     p.text(words, RectF { x: line.x + 39.0, w: 120.0, ..line }, &name);
                     p.text(value, RectF { x: line.x + 140.0, w: line.w - 151.0, ..line }, &TextStyle { size: 13.0, color: theme.subtext, align: Align::Right, ..name });
@@ -960,6 +1051,9 @@ impl AgentPanel {
         for i in 0..n {
             let a = if what == Pop::Menu { menu[i].3.clone() } else { AgentAction::Take(i) };
             hits.extend(seen(row(i), list).map(|s| hit(s, a)));
+        }
+        if what == Pop::Menu && self.modes {
+            self.draw_modes(p, r, hits);
         }
     }
 
@@ -1099,9 +1193,14 @@ impl AgentPanel {
 
     fn draw_chat(&mut self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
-        let words_h = self.grow(p, r.w - BEFORE - AFTER, SAID, REPLY_LINES);
-        let bar_h = (words_h + 24.0).max(TOOL + 12.0) + self.tray();
-        let view = RectF { h: r.h - bar_h - GAP, ..r };
+        let asks = !self.asks.is_empty();
+        let (bar_h, words_h) = if asks {
+            self.ask_h(p, r)
+        } else {
+            let words_h = self.grow(p, r.w - BEFORE - AFTER, SAID, REPLY_LINES);
+            ((words_h + 24.0).max(TOOL + 12.0) + self.tray(), words_h)
+        };
+        let view = RectF { h: (r.h - bar_h - GAP).max(0.0), ..r };
         let mut moving = self.moving;
         if let Some(Item::Said(s)) = self.reveal.and_then(|i| self.rows.get(i)).map(|row| &row.item) {
             let all = s.chars().count();
@@ -1174,7 +1273,8 @@ impl AgentPanel {
         drop(waiting);
         self.brands = brands;
         self.waiting = queue;
-        self.draw_bar(p, RectF { y: r.y + r.h - bar_h, h: bar_h, ..r }, words_h, hits);
+        let low = RectF { y: r.y + r.h - bar_h, h: bar_h, ..r };
+        if asks { self.draw_ask(p, low, words_h, hits) } else { self.draw_bar(p, low, words_h, hits) }
     }
 
     /// A row of steps: the finished ones in a few words, or one by one when
@@ -1227,7 +1327,10 @@ impl AgentPanel {
         let card = RectF { y, h: CARD_H + lines.len() as f32 * CODE_H + if lines.is_empty() { 0.0 } else { 7.0 }, ..row };
         p.round_rect(card, 12.0, faint(theme.text, 0x12));
         let head = RectF { x: card.x + 11.0, w: card.w - 22.0, h: CARD_H, ..card };
-        draw_step(p, head, &self.steps[s]);
+        // It isn't at work yet: it waits for the user.
+        let waits = self.asks.iter().any(|a| a.q.step == self.steps[s].id);
+        let state = if waits { State::Refused } else { self.steps[s].state };
+        draw_step(p, head, &Step { state, ..self.steps[s].clone() });
         if !self.steps[s].diff.lines.is_empty() {
             hits.extend(seen(RectF { h: CARD_H, ..card }, view).map(|v| hit(v, AgentAction::Step(s))));
         }
@@ -1328,11 +1431,15 @@ impl Panel for AgentPanel {
         }
         // What came while it was closed is in its place at once.
         self.moving = false;
+        if !self.asks.is_empty() && self.page != Page::Task {
+            self.go(Page::Task);
+        }
     }
 
     /// The agent goes on working: it is stopped by hand, or with the app.
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.text.keys.release();
+        self.why.release();
         self.keep_member();
         self.pop = None;
     }
@@ -1424,12 +1531,19 @@ impl Panel for AgentPanel {
                 self.moving = true;
             }
             AgentAction::Mode => {
-                self.kept.mode = MODES[(self.mode() + 1) % MODES.len()].0.into();
-                self.keep();
+                let on = self.pop == Some(Pop::Menu) && self.modes;
+                if self.pop != Some(Pop::Menu) {
+                    self.open(Pop::Menu);
+                }
+                self.modes = !on;
+                self.side_at = RectF::default();
             }
+            AgentAction::Pick(i) => self.pick_mode(*i),
+            AgentAction::Answer(id, say) => self.say(*id, *say, ctx),
             AgentAction::Send => self.send(ctx),
             AgentAction::Stop => {
                 self.run = None;
+                self.desk = None;
                 self.finish("Dihentikan.", Some(false));
                 self.popups.clear();
             }
@@ -1442,6 +1556,11 @@ impl Panel for AgentPanel {
                 }
             }
             AgentAction::Nothing => {}
+            #[cfg(test)]
+            AgentAction::Say(words) => {
+                self.text.set(words);
+                self.send(ctx);
+            }
             AgentAction::Step(i) => {
                 self.follow = false;
                 self.moving = true;
@@ -1500,7 +1619,9 @@ impl Panel for AgentPanel {
 
     /// While it works or something is on its way: for the dots, words and rows.
     fn tick_ms(&self) -> Option<u32> {
-        ((self.busy || self.moving) && animations_on()).then_some(FRAME_MS)
+        // Nothing moves while it waits for the user, but for others at work.
+        let works = self.busy && (self.asks.is_empty() || self.works.iter().any(|w| w.state == State::Running));
+        ((works || self.moving) && animations_on()).then_some(FRAME_MS)
     }
 
     fn on_char(&mut self, c: char, ctx: &mut Ctx) -> bool {
@@ -1523,6 +1644,10 @@ impl Panel for AgentPanel {
             }
             return true;
         }
+        if self.why.active() {
+            self.why_char(c, ctx);
+            return true;
+        }
         if !self.text.keys.active() {
             return false;
         }
@@ -1530,6 +1655,9 @@ impl Panel for AgentPanel {
         match c {
             '\u{1b}' if self.pop.is_some() => self.pop = None,
             '\u{1b}' => self.text.keys.release(),
+            // A question came up in the middle of a word: what is typed goes on
+            // into the box behind it, but nothing is sent.
+            '\r' if !self.asks.is_empty() => {}
             '\r' if !shift => self.send(ctx),
             CTRL_V => {
                 match watch::read_for_paste(ctx.hwnd) {
@@ -1561,7 +1689,7 @@ impl Panel for AgentPanel {
     fn on_press(&mut self, x: f32, y: f32, ctx: &mut Ctx) -> bool {
         self.selecting = false;
         if self.pop.is_some() {
-            if self.pop_at.contains(x, y) || (self.pop == Some(Pop::Model) && self.side_at.contains(x, y)) {
+            if self.pop_at.contains(x, y) || self.side_at.contains(x, y) {
                 return false;
             }
             // A click beside it only closes it.
@@ -1581,6 +1709,13 @@ impl Panel for AgentPanel {
                 self.selecting = true;
             }
             return name || job;
+        }
+        if self.page == Page::Task && !self.asks.is_empty() {
+            let on = self.stage == Stage::Why && self.why_at.contains(x, y);
+            if on && !self.why.active() {
+                self.why.focus(ctx.hwnd);
+            }
+            return on;
         }
         // Anywhere in the box but on its buttons counts as on the words.
         let (b, w) = (self.boxed, self.typed);
@@ -1608,7 +1743,7 @@ impl Panel for AgentPanel {
     /// Not while it works and nothing is being written: then the island may
     /// close, and shows the steps there.
     fn holds_open(&self) -> bool {
-        self.name.has_keyboard() || self.job.keys.has_keyboard() || self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
+        self.name.has_keyboard() || self.why.has_keyboard() || self.job.keys.has_keyboard() || self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
     }
 
     fn smooth_wheel(&self) -> bool {
@@ -1621,8 +1756,14 @@ impl Panel for AgentPanel {
         self.follow = self.page == Page::Task && v >= self.most - 1.0;
     }
 
+    fn on_hover(&mut self, x: f32, y: f32) {
+        self.pointer = (x, y);
+    }
+
     fn on_wheel(&mut self, delta: i32) -> bool {
-        if self.pop.is_some() {
+        if self.page == Page::Task && !self.asks.is_empty() && self.ask_at.contains(self.pointer.0, self.pointer.1) {
+            self.ask_scroll = (self.ask_scroll - delta as f32 / 120.0 * CODE_H * 2.0).clamp(0.0, self.ask_most);
+        } else if self.pop.is_some() {
             self.pop_scroll = (self.pop_scroll - delta as f32 / 120.0 * ROW_H).max(0.0);
         } else if self.page == Page::Write {
             self.text.on_wheel(delta);
@@ -1636,7 +1777,11 @@ impl Panel for AgentPanel {
         std::mem::take(&mut self.popups)
     }
 
-    /// The step under way, on the closed island.
+    fn question(&self) -> Option<Question> {
+        self.asks.front().map(|a| a.q.clone())
+    }
+
+    /// The step under way, on the closed island, or what it waits for.
     fn live(&self) -> Option<Live> {
         if !self.busy {
             return None;
@@ -1645,7 +1790,11 @@ impl Panel for AgentPanel {
             Some(Item::Steps(all)) => all.last().and_then(|i| self.steps.get(*i)),
             _ => None,
         };
-        let plain = LiveDetail { brand: Some(self.engine.brand()), team: Vec::new(), count: String::new(), what: String::new(), added: 0, removed: 0 };
+        let plain = LiveDetail { brand: Some(self.engine.brand()), team: Vec::new(), asks: false, count: String::new(), what: String::new(), added: 0, removed: 0 };
+        if let Some(a) = self.asks.front() {
+            let detail = LiveDetail { brand: None, asks: true, what: a.q.short(), ..plain };
+            return Some(Live { art: None, glyph: GLYPH_COMMAND, color: ORANGE, playing: false, title: "Butuh izin".into(), artist: String::new(), detail: Some(detail), lyric: None, next_lyric_ms: None });
+        }
         // The team, while it works: the newest that is still at it.
         if let Some(Item::Crew(all)) = self.rows.last().map(|r| &r.item)
             && let Some(w) = all.iter().rev().map(|i| &self.works[*i]).find(|w| w.state == State::Running)
@@ -1720,6 +1869,10 @@ mod tests {
             }
         }
         assert!(hits(&mut after(8)).contains(&AgentAction::Stop));
+        let mut modes = AgentPanel::new();
+        modes.open(Pop::Menu);
+        modes.modes = true;
+        assert!((0..MODES.len()).all(|i| hits(&mut modes).contains(&AgentAction::Pick(i))));
         let mut done = after(usize::MAX);
         assert!(hits(&mut done).contains(&AgentAction::Fold(1)));
         done.unfolded.push(1);
@@ -1770,6 +1923,36 @@ mod tests {
         assert_eq!((a.finished(1).len(), a.under_way(1)), (3, None));
         a.told(&Update::Done { text: "Oke".into(), failed: false });
         assert_eq!(a.took.iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A conversation in which `q` is asked, long enough ago for a click.
+    fn asking(q: Question) -> (AgentPanel, std::sync::mpsc::Receiver<Answer>) {
+        let mut a = after(8);
+        let (reply, said) = std::sync::mpsc::channel();
+        a.asked(&Asked { q, reply });
+        a.asked_at = 0;
+        (a, said)
+    }
+
+    #[test]
+    fn a_question_stands_where_the_box_was_with_all_its_buttons() {
+        use crate::agent::ask::tests::{command, edit};
+        let buttons = |a: &mut AgentPanel| hits(a).into_iter().filter_map(|h| if let AgentAction::Answer(_, say) = h { Some(say) } else { None }).collect::<Vec<_>>();
+        let (mut a, _said) = asking(command("npm test -- laporan"));
+        assert_eq!(buttons(&mut a), [Say::Why, Say::Always, Say::Once]);
+        assert!(!hits(&mut a).contains(&AgentAction::Send));
+        a.stage = Stage::Always;
+        assert_eq!(buttons(&mut a), [Say::Back, Say::Folder, Say::Chat]);
+        a.stage = Stage::Why;
+        assert_eq!(buttons(&mut a), [Say::No, Say::Back]);
+        assert!(a.why_at.w > 100.0);
+        assert_eq!(buttons(&mut asking(command("rm -rf dist")).0), [Say::Why, Say::Once]);
+        assert_eq!(buttons(&mut asking(edit(r"D:\Kerja\laporan\a.tsx")).0), [Say::Why, Say::Always, Say::Once]);
+        // One that is too long to be seen at once can't be allowed before it was.
+        let (mut long, _said) = asking(command(&"echo baris yang lumayan panjang juga isinya\n".repeat(12)));
+        assert_eq!(buttons(&mut long), [Say::Why, Say::More]);
+        long.ask_scroll = long.ask_most;
+        assert_eq!(buttons(&mut long), [Say::Why, Say::Always, Say::Once]);
     }
 
     fn offered() -> Vec<Model> {
@@ -2137,6 +2320,26 @@ mod tests {
         let mut code = after(0);
         code.told(&Update::Done { text: "Jalanin ini:\n```\ncargo build --release\n```\nLalu buka lagi pilnya.".into(), failed: false });
         code.text.set("Mantap. Sekarang coba jalanin semua tesnya, lalu kasih tahu gw mana yang masih gagal dan kenapa.");
+        use crate::agent::ask::tests::{command, edit};
+        let asks = |q: Question, stage: Stage| {
+            let mut a = asking(q).0;
+            a.stage = stage;
+            a
+        };
+        let mut theirs = asks(command("npm install pdf-lib"), Stage::Choose);
+        theirs.asks[0].q.who = Some(("Koding".into(), "K".into(), COLORS[1]));
+        let twice = theirs.asks[0].clone();
+        theirs.asks.push_back(twice);
+        let mut modes = page("");
+        modes.kept.mode = "ask".into();
+        modes.open(Pop::Menu);
+        modes.modes = true;
+        let mut no = asking(command("npm test -- laporan")).0;
+        no.settle(Answer::No(String::new()));
+        for (name, a) in [("command", asks(command("npm test -- laporan"), Stage::Choose)), ("always", asks(command("npm test -- laporan"), Stage::Always)), ("why", asks(command("npm test -- laporan"), Stage::Why)), ("danger", asks(command("rm -rf dist && npm run build"), Stage::Choose)), ("edit", asks(edit(r"D:\Kerja\laporan\src\laporan.tsx"), Stage::Choose)), ("long", asks(command(&"node scripts/uji.js --semua --laporan bulanan\n".repeat(9)), Stage::Choose)), ("team", theirs), ("modes", modes), ("no", no)] {
+            let mut a = a;
+            shot::tab_as(&format!("agent-n-{name}"), PanelId::Ai, |p, area, hits| a.draw(p, area, hits));
+        }
         for (name, mut a) in [("a-empty", page("")), ("b-filed", filed), ("c-menu", menu), ("d-work", work), ("e-done", done), ("f-focus", focus), ("g-model", model), ("ga-claude", claude), ("ta-lead", lead), ("tb-team", team), ("tc-member", member), ("td-working", working()), ("h-folder", folder), ("i-tall", tall), ("j-words", words), ("k-queue", queue), ("l-open", open), ("m-code", code)] {
             shot::tab_as(&format!("agent-{name}"), PanelId::Ai, |p, area, hits| {
                 let sent = a.rows.iter_mut().filter_map(|r| if let Item::You(m) = &mut r.item { Some(&mut m.files) } else { None });

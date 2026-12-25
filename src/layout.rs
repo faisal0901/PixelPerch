@@ -71,14 +71,16 @@ pub enum SizeClass {
     Level,
     /// A brief popup with two lines of text (a notification).
     Popup,
+    /// A question with buttons: an agent wants to do something.
+    Ask,
     Expanded,
 }
 
 impl SizeClass {
-    pub const ALL: [SizeClass; 7] = [SizeClass::Slim, SizeClass::Idle, SizeClass::Collapsed, SizeClass::Music, SizeClass::Level, SizeClass::Popup, SizeClass::Expanded];
+    pub const ALL: [SizeClass; 8] = [SizeClass::Slim, SizeClass::Idle, SizeClass::Collapsed, SizeClass::Music, SizeClass::Level, SizeClass::Popup, SizeClass::Ask, SizeClass::Expanded];
 
     pub fn is_popup(self) -> bool {
-        matches!(self, SizeClass::Level | SizeClass::Popup)
+        matches!(self, SizeClass::Level | SizeClass::Popup | SizeClass::Ask)
     }
 }
 
@@ -115,8 +117,12 @@ pub fn island_size_dip(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
         }
         SizeClass::Collapsed => (cfg.collapsed_w, cfg.collapsed_h),
         SizeClass::Music => ((cfg.collapsed_w + MUSIC_TITLE_W).min(cfg.expanded_w.max(OPEN_WIDTH_MIN)), cfg.collapsed_h),
-        SizeClass::Level | SizeClass::Popup => {
-            let (w, h) = if size == SizeClass::Level { LEVEL_SIZE } else { POPUP_SIZE };
+        SizeClass::Level | SizeClass::Popup | SizeClass::Ask => {
+            let (w, h) = match size {
+                SizeClass::Level => LEVEL_SIZE,
+                SizeClass::Ask => crate::agent::ask::POPUP_SIZE,
+                _ => POPUP_SIZE,
+            };
             ((w + 2.0 * shoulder_dip(cfg, size)).min(cfg.expanded_w), h)
         }
         SizeClass::Expanded => (cfg.expanded_w.max(OPEN_WIDTH_MIN), cfg.expanded_h),
@@ -190,7 +196,7 @@ pub fn corner_radius(cfg: &IslandCfg, size: SizeClass, scale: f32) -> f32 {
     let (_, h) = island_size_dip(cfg, size);
     let r = match size {
         SizeClass::Slim | SizeClass::Idle | SizeClass::Collapsed | SizeClass::Music => cfg.radius_collapsed,
-        SizeClass::Level | SizeClass::Popup | SizeClass::Expanded => cfg.radius_expanded,
+        SizeClass::Level | SizeClass::Popup | SizeClass::Ask | SizeClass::Expanded => cfg.radius_expanded,
     };
     r.min(h / 2.0) * scale
 }

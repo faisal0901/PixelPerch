@@ -221,6 +221,10 @@ pub trait Panel {
     fn take_popups(&mut self) -> Vec<crate::popups::PopupKind> {
         Vec::new()
     }
+    /// What an agent waits to be allowed.
+    fn question(&self) -> Option<crate::agent::ask::Question> {
+        None
+    }
     /// A countdown to show on the closed island while nothing plays.
     fn countdown(&self) -> Option<String> {
         None
@@ -247,6 +251,8 @@ pub struct LiveDetail {
     /// Whose logo turns beside it; with a team their faces stand there.
     pub brand: Option<crate::ui::brand::Brand>,
     pub team: Vec<(String, crate::config::Rgba)>,
+    /// It waits for the user to allow something.
+    pub asks: bool,
     /// How many of the team are done.
     pub count: String,
     pub what: String,
