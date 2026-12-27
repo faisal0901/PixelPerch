@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, RegisterClassExW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, RegisterClassExW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetWindowPos, WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -17,6 +17,7 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 
 use super::flyout::pop_origin;
 use super::geometry::{self, Side};
+use super::motion::Spring;
 use crate::config::Theme;
 use crate::layout::{RectF, RectI};
 use crate::log;
@@ -37,6 +38,9 @@ const TEXT: f32 = 12.0;
 const MAX_W: f32 = 360.0;
 const MAX_LINES: usize = 4;
 const GAP: f32 = 8.0;
+const SOFT_RADIUS: f32 = 11.0;
+/// How it glides from one button to the next (s, and how little it swings).
+const GLIDING: (f32, f32) = (0.26, 0.86);
 
 /// The tip, when one is up.
 #[derive(Default)]
@@ -74,6 +78,43 @@ impl Tip {
         self.show(dev, cache, theme, text, anchor, mon, side);
     }
 
+    /// The name of what the pointer has come to: a tip already up takes the
+    /// new words and glides there (see `follow`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn name(&mut self, dev: &RenderDevice, cache: &TextCache, theme: &Theme, text: &str, anchor: RectI, mon: &MonitorInfo, side: Side) {
+        let lines = tip_lines(text);
+        if let Some(t) = self.shown.as_mut().filter(|t| t.lines == lines.len() && t.at.is_some()) {
+            match t.rename(dev, cache, theme, &lines, mon) {
+                Ok(()) => return t.head_for(anchor, mon, side),
+                Err(e) => log::debug(&format!("taskbar tip failed: {e}")),
+            }
+        }
+        self.show(dev, cache, theme, text, anchor, mon, side);
+        if let Some(t) = &mut self.shown {
+            t.at = Some(Spring::at(0.0));
+            t.head_for(anchor, mon, side);
+            t.at = t.at.map(|s| Spring::at(s.to));
+        }
+    }
+
+    /// The next frame of a name on its way to `anchor`, whose icon moves too.
+    pub fn follow(&mut self, anchor: RectI, mon: &MonitorInfo, side: Side, dt: f32, pace: f32, animate: bool) {
+        let Some(t) = &mut self.shown else { return };
+        if t.at.is_none() {
+            return;
+        }
+        t.head_for(anchor, mon, side);
+        if let Some(s) = &mut t.at {
+            if animate { s.step(GLIDING.0 * pace, GLIDING.1, dt, 0.4) } else { *s = Spring::at(s.to) }
+        }
+        t.put();
+    }
+
+    /// A name is still on its way.
+    pub fn moving(&self) -> bool {
+        self.shown.as_ref().and_then(|t| t.at).is_some_and(|s| s.moving())
+    }
+
     pub fn hide(&mut self) {
         self.shown = None;
     }
@@ -109,6 +150,12 @@ struct TipWindow {
     /// Its width (px): words drawn again never make it narrower, so it
     /// doesn't jump about as numbers change.
     w: i32,
+    h: i32,
+    /// Its corner along the dock (screen px), for one that names what is
+    /// under the pointer, and across it.
+    at: Option<Spring>,
+    across: i32,
+    vertical: bool,
 }
 
 fn register_class() {
@@ -157,7 +204,10 @@ impl TipWindow {
             // Drawn first at the widest; the glass then fits the text.
             let widest = draw_lines(dev, cache, theme, &visual, s, lines)?;
             let w = px(widest.ceil() + 2.0 * PAD_X).min(max_w);
-            visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
+            if super::soft() {
+                visual.soften();
+            }
+            visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, radius() * s, None, 0.0, false)?;
             let r = geometry::beside(anchor, w, h, mon.rect, px(GAP), side);
             let (ox, oy) = pop_origin(r, anchor);
             visual.pop(Vector2 { x: ox, y: oy }, true)?;
@@ -167,7 +217,7 @@ impl TipWindow {
             Ok((visual, w))
         })();
         match built {
-            Ok((visual, w)) => Ok(TipWindow { hwnd, visual, lines: lines.len(), w }),
+            Ok((visual, w)) => Ok(TipWindow { hwnd, visual, lines: lines.len(), w, h, at: None, across: 0, vertical: side.is_vertical() }),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -178,7 +228,46 @@ impl TipWindow {
     }
 }
 
+fn radius() -> f32 {
+    if super::soft() { SOFT_RADIUS } else { RADIUS }
+}
+
 impl TipWindow {
+    /// Another thing's name, as wide as that needs.
+    fn rename(&mut self, dev: &RenderDevice, cache: &TextCache, theme: &Theme, lines: &[String], mon: &MonitorInfo) -> Result<()> {
+        let s = mon.scale;
+        let px = |v: f32| (v * s).round() as i32;
+        let widest = draw_lines(dev, cache, theme, &self.visual, s, lines)?;
+        let w = px(widest.ceil() + 2.0 * PAD_X).min(px(MAX_W));
+        if w != self.w {
+            // It stays in the middle of where it was.
+            if let Some(at) = self.at.as_mut().filter(|_| !self.vertical) {
+                at.x += (self.w - w) as f32 / 2.0;
+            }
+            self.w = w;
+            self.visual.set_shape(Vector2 { x: w as f32, y: self.h as f32 }, Vector2 { x: 0.0, y: 0.0 }, radius() * s, None, 0.0, false)?;
+        }
+        Ok(())
+    }
+
+    fn head_for(&mut self, anchor: RectI, mon: &MonitorInfo, side: Side) {
+        let r = geometry::beside(anchor, self.w, self.h, mon.rect, (GAP * mon.scale).round() as i32, side);
+        let (along, across) = if self.vertical { (r.top, r.left) } else { (r.left, r.top) };
+        self.across = across;
+        if let Some(at) = &mut self.at {
+            at.to = along as f32;
+        }
+    }
+
+    fn put(&self) {
+        let Some(at) = self.at else { return };
+        let along = at.x.round() as i32;
+        let (x, y) = if self.vertical { (self.across, along) } else { (along, self.across) };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, self.w, self.h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
     /// New words in the same window; it grows if they need more room.
     #[allow(clippy::too_many_arguments)]
     fn redraw(&mut self, dev: &RenderDevice, cache: &TextCache, theme: &Theme, lines: &[String], anchor: RectI, mon: &MonitorInfo, side: Side) -> Result<()> {
@@ -191,7 +280,7 @@ impl TipWindow {
         }
         self.w = w;
         let h = px(2.0 * PAD_Y + lines.len() as f32 * LINE_H);
-        self.visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
+        self.visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, radius() * s, None, 0.0, false)?;
         let r = geometry::beside(anchor, w, h, mon.rect, px(GAP), side);
         unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, w, h, SWP_NOACTIVATE) }
     }

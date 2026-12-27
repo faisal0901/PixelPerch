@@ -379,14 +379,17 @@ impl Host {
     pub(super) fn task_cells(&mut self, i: usize) -> Vec<TaskCell> {
         let scale = self.bars[i].monitor.scale;
         let px = icons::native_icon_px(ICON, scale);
-        let large_px = LARGE_PX.max(icons::native_icon_px(ICON * 2.0, scale));
+        let big = self.bars[i].big;
+        // The dock's own look draws them at every size up to its largest.
+        let largest = big.map_or(ICON * 2.0, |b| b.icon * (1.0 + super::motion::GROWTH));
+        let large_px = LARGE_PX.max(icons::native_icon_px(largest, scale));
         let active = self.tasks.active();
         let groups = self.bar_groups(i);
         let mut out = Vec::with_capacity(groups.len());
         for g in &groups {
             let sources = self.icon_sources(g);
             let icon = self.icons.get(&self.dev, &g.key, &sources, px);
-            let large = if self.cfg.zoom { self.icons.get_zoom(&self.dev, &g.key, &sources, px, large_px) } else { None };
+            let large = if self.cfg.zoom || big.is_some() { self.icons.get_zoom(&self.dev, &g.key, &sources, px, large_px) } else { None };
             let unread = if self.cfg.badges { self.badges.count(&self.app_ids(g)) } else { 0 };
             out.push(TaskCell {
                 icon,
@@ -550,7 +553,10 @@ impl Host {
     pub(super) fn click_task(&mut self, i: usize, g: usize, anchor: Option<RectI>) {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
         match click_action(&group, self.tasks.active(), winwatch::is_minimised) {
-            TaskClick::Launch => self.launch_group(&group),
+            TaskClick::Launch => {
+                self.hop(i, g);
+                self.launch_group(&group);
+            }
             TaskClick::Activate(h) => winwatch::activate(h),
             TaskClick::Minimize(h) => winwatch::minimize(h),
             TaskClick::Choose => {
@@ -711,7 +717,7 @@ impl Host {
             .map(|l| MenuItem::item(tr(l.label()).into(), l.glyph(), None, l == DockLine::Update, l.cmd()))
             .collect();
         let b = &self.bars[i];
-        let anchor = geometry::pointer_anchor(b.rect, b.rect.left + x, b.rect.top + y, b.side.is_vertical());
+        let anchor = geometry::pointer_anchor(b.body(), b.rect.left + x, b.rect.top + y, b.side.is_vertical());
         self.toggle_menu(i, MenuOf::Dock, items, Some(anchor), flyout::MENU_W);
     }
 
@@ -1021,7 +1027,7 @@ impl Host {
         self.fading.push(f);
         if let Some(b) = self.bars.first() {
             unsafe {
-                SetTimer(Some(b.hwnd), TIMER_FADE, flyout::FADE_MS, None);
+                SetTimer(Some(b.hwnd), TIMER_FADE, flyout::fade_ms(), None);
             }
         }
     }
@@ -1158,6 +1164,7 @@ impl Host {
             || self.peek.as_ref().is_some_and(|p| p.hwnd.0 as isize == h)
             || self.flyout.as_ref().is_some_and(|f| f.flyout.hwnd.0 as isize == h)
             || self.fading.iter().any(|f| f.hwnd.0 as isize == h)
+            || self.leaving.iter().any(|p| p.hwnd.0 as isize == h)
     }
 }
 

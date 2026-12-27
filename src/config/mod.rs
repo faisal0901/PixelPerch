@@ -660,6 +660,17 @@ pub enum BarShape {
     Island,
 }
 
+/// What the dock looks like and how it moves (this fork's own).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BarLook {
+    /// Small icons inside the glass.
+    #[default]
+    Bar,
+    /// Large icons that grow out of the glass in a wave, on soft springs.
+    Dock,
+}
+
 /// The tray icons and their "^" button move together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -703,6 +714,7 @@ pub struct TaskbarCfg {
     /// its jobs: for checking the look only.
     pub preview: bool,
     pub monitors: BarMonitors,
+    pub look: BarLook,
     pub shape: BarShape,
     pub edge: BarEdge,
     /// Off: the dock stays, and maximised windows stop beside it.
@@ -780,6 +792,7 @@ impl Default for TaskbarCfg {
             enabled: false,
             preview: false,
             monitors: BarMonitors::All,
+            look: BarLook::Bar,
             shape: BarShape::Notch,
             edge: BarEdge::Auto,
             autohide: true,
@@ -827,6 +840,12 @@ impl TaskbarCfg {
 
     pub fn hiding(&self) -> BarHide {
         if self.autohide { self.hide } else { BarHide::Off }
+    }
+
+    /// Whether it has the look of `BarLook::Dock`. Along the whole edge there
+    /// is no room beside the icons for the wave.
+    pub fn is_dock(&self) -> bool {
+        self.look == BarLook::Dock && self.width == BarWidth::Fit
     }
 
     pub fn height_dip(&self) -> f32 {
@@ -1043,6 +1062,18 @@ impl Config {
                 self.panels = with_panel(&self.panels, name);
             }
         }
+    }
+
+    /// The dock's theme. With the dock's own look one that is a plain colour
+    /// is dark glass there, unless the user chose how solid things are.
+    pub fn dock_theme(&self) -> Theme {
+        const GLASS: f32 = 66.0;
+        let t = self.active_theme();
+        if self.taskbar.is_dock() && t.backdrop == Backdrop::Solid && self.island.opacity.is_none() {
+            // Not `chosen`: without a blur behind it still gets denser.
+            return Theme { chosen: false, ..t.with_opacity(GLASS) };
+        }
+        t.clone()
     }
 
     /// The selected theme, or `glass` when the name is unknown.
@@ -1362,6 +1393,17 @@ speed = \"quick\"
         let c = parse("[themes.black]\nbackdrop=\"solid\"\ntint=\"#101010\"").unwrap();
         assert_eq!(c.themes["black"].tint, Rgba(0x10, 0x10, 0x10, 0xFF));
         assert!(c.themes.contains_key("glass"));
+    }
+
+    #[test]
+    fn a_plain_theme_is_glass_on_the_dock_only_with_its_own_look() {
+        let dock = |text: &str| parse(text).unwrap().dock_theme();
+        assert_eq!(dock("theme = \"black\"").backdrop, Backdrop::Solid);
+        let own = dock("theme = \"black\"\n[taskbar]\nlook = \"dock\"");
+        assert!(own.backdrop == Backdrop::Glass && own.tint == Rgba(0, 0, 0, 168) && !own.chosen);
+        let chosen = dock("theme = \"black\"\n[island]\nopacity = 100\n[taskbar]\nlook = \"dock\"");
+        assert_eq!(chosen.tint.3, 0xFF, "how solid the user wants it");
+        assert_eq!(dock("theme = \"black\"\n[taskbar]\nlook = \"dock\"\nwidth = \"full\"").backdrop, Backdrop::Solid);
     }
 
     #[test]

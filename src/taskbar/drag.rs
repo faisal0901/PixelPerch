@@ -60,6 +60,12 @@ pub fn moved<T: Clone>(list: &[T], from: usize, to: usize) -> Vec<T> {
     v
 }
 
+impl Press {
+    pub(super) fn is_drag(&self) -> bool {
+        self.dragging
+    }
+}
+
 impl Host {
     /// The button went down on the "^" flyout's icon `icon`, at `at` (px).
     pub(super) fn flyout_press(&mut self, icon: Option<usize>, at: (i32, i32)) {

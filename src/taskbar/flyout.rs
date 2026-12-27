@@ -31,6 +31,7 @@ pub const CLASS: PCWSTR = w!("PixelPerchFlyout");
 
 /// Corner radius and the gap from the dock (DIP).
 const RADIUS: f32 = 12.0;
+const SOFT_RADIUS: f32 = 18.0;
 const GAP: f32 = 8.0;
 /// A second click on the button that opened it, this soon after it
 /// closed, means "close", not "open again" (ms).
@@ -43,6 +44,21 @@ pub const LIST_W: f32 = 280.0;
 /// How long a closed flyout takes to fade before it is dropped (ms); a
 /// little longer than the fade itself.
 pub const FADE_MS: u32 = 160;
+/// The same on soft springs.
+const SOFT_FADE_MS: u32 = 230;
+/// Room around a soft one in its window (DIP): it grows a little past its size.
+pub const SWING: f32 = 10.0;
+
+/// How long a closed flyout is kept (ms).
+pub fn fade_ms() -> u32 {
+    let ms = if super::soft() { SOFT_FADE_MS } else { FADE_MS };
+    (ms as f32 * super::pace().max(1.0)) as u32
+}
+
+/// The room around a popup in its window (px).
+pub fn swing_px(scale: f32) -> i32 {
+    if super::soft() { (SWING * scale).round() as i32 } else { 0 }
+}
 /// A glass menu (DIP): its width and row heights.
 pub const MENU_W: f32 = 220.0;
 pub const MENU_TASK_W: f32 = 260.0;
@@ -277,6 +293,8 @@ pub struct Flyout {
     scale: f32,
     /// Its size (DIP).
     pub size: (f32, f32),
+    /// The room around it in its window (px).
+    pub swing: i32,
     /// Where it grows from and shrinks back to (px, from its corner).
     origin: Vector2,
 }
@@ -293,17 +311,19 @@ impl Flyout {
         } else {
             geometry::flyout_rect(anchor, w, h, mon.rect, gap, side)
         };
-        let (ox, oy) = pop_origin(r, anchor);
+        let m = swing_px(s);
+        let window = RectI { left: r.left - m, top: r.top - m, right: r.right + m, bottom: r.bottom + m };
+        let (ox, oy) = pop_origin(window, anchor);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS,
                 w!("PixelPerch flyout"),
                 WS_POPUP,
-                r.left,
-                r.top,
-                w,
-                h,
+                window.left,
+                window.top,
+                window.width(),
+                window.height(),
                 None,
                 None,
                 Some(GetModuleHandleW(None)?.into()),
@@ -321,11 +341,19 @@ impl Flyout {
             visual.set_theme(theme)?;
             visual.resize_content(dev, w as f32, h as f32)?;
             let size = Vector2 { x: w as f32, y: h as f32 };
-            visual.set_shape(size, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
+            // Drawn from the glass's corner, wherever that is in the window.
+            visual.content_from_island();
+            let radius = if super::soft() {
+                visual.soften();
+                SOFT_RADIUS
+            } else {
+                RADIUS
+            };
+            visual.set_shape(size, Vector2 { x: m as f32, y: m as f32 }, radius * s, None, 0.0, false)?;
             Ok(visual)
         })();
         match built {
-            Ok(visual) => Ok(Flyout { hwnd, kind, visual, scale: s, size: size_dip, origin: Vector2 { x: ox, y: oy } }),
+            Ok(visual) => Ok(Flyout { hwnd, kind, visual, scale: s, size: size_dip, swing: m, origin: Vector2 { x: ox, y: oy } }),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -383,6 +411,7 @@ impl Flyout {
 
     /// A client point (physical px) in DIP, as what is drawn counts it.
     pub fn to_dip(&self, x: i32, y: i32) -> (f32, f32) {
+        let (x, y) = (x - self.swing, y - self.swing);
         let x = x as f32 / self.scale;
         (if crate::i18n::rtl() { self.size.0 - x } else { x }, y as f32 / self.scale)
     }

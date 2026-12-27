@@ -85,12 +85,14 @@ impl Host {
             return false;
         }
         self.tip.hide();
-        let of = PeekOf { key: &key, bar: i, anchor, monitor: &mon, side: self.side, windows };
+        let from = self.peek.as_ref().filter(|p| p.bar == i).map(Peek::middle_now);
+        let of = PeekOf { key: &key, bar: i, anchor, monitor: &mon, side: self.side, windows, from };
         match Peek::open(&self.dev, &self.theme, of) {
             Ok(p) => {
                 self.draw_peek(&p);
                 p.show();
                 self.peek = Some(p);
+                self.wake();
                 unsafe {
                     SetTimer(Some(self.bars[i].hwnd), TIMER_PEEK, PEEK_MS, None);
                 }
@@ -111,12 +113,18 @@ impl Host {
     }
 
     pub(super) fn close_peek(&mut self) {
-        let Some(p) = self.peek.take() else { return };
+        let Some(mut p) = self.peek.take() else { return };
+        let bar = p.bar;
+        if super::soft() {
+            p.leave();
+            self.leaving.push(p);
+            self.wake();
+        }
         // The dock stayed as it was for them (see `on_bar_left`).
-        let left = self.bars.get(p.bar).is_some_and(|b| !pointer_in(b.rect));
+        let left = self.bars.get(bar).is_some_and(|b| !pointer_in(b.body()));
         if left && self.hover.is_none() {
-            self.move_lens(p.bar, None);
-            self.bars[p.bar].show_hover(None, &self.theme);
+            self.move_lens(bar, None);
+            self.bars[bar].show_hover(None, &self.theme);
         }
     }
 

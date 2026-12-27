@@ -284,6 +284,11 @@ Windows' taskbar:
 - hidden while a window is maximised, always, or never; an app that flashes for
   attention brings it out for a few seconds
 
+**Another look** (this fork's own): with `look = "dock"` under `[taskbar]` in
+`config.toml` the dock has large icons that grow in a wave under the pointer.
+Previews and menus come out of their icon, glide on to the next one, and an app
+that starts hops. It looks best floating (`shape = "island"`) and 64 high.
+
 With **Tray icons** set to **Main screen**, only the date and time follow
 the apps on other docks. Choose **Every screen** for all system controls.
 

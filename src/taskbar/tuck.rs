@@ -195,11 +195,18 @@ impl Host {
     fn in_use(&self, i: usize) -> bool {
         let b = &self.bars[i];
         let out = b.hiding.place() == Place::Out;
-        (out && pointer_in(b.rect))
+        (out && pointer_in(b.body()))
             || (out && pointer_in(b.keep_open_strip()))
             || self.flyout.as_ref().is_some_and(|f| f.bar == i)
             || self.peek.as_ref().is_some_and(|p| p.bar == i)
-            || (out && menu_against(b.rect, b.monitor.rect))
+            || (out && menu_against(b.body(), b.monitor.rect))
+    }
+
+    /// As if a window wanted the dock's space, or no longer did.
+    #[cfg(test)]
+    pub(super) fn apply_cover(&mut self, i: usize, covered: bool) {
+        let next = self.bars[i].hiding.set_cover(if covered { super::hide::Cover::Window } else { super::hide::Cover::Clear }, false);
+        self.apply_hiding(i, next);
     }
 
     fn apply_hiding(&mut self, i: usize, next: Hiding) {

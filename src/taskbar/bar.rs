@@ -29,7 +29,8 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use super::geometry::{self, Side};
 use super::hide::{self, Hiding, Place};
 use super::drop;
-use super::layout::{BUTTON_W, Contents, DOCK_PAD, DockParts, TRAY_W, layout_dock, stretch};
+use super::layout::{BUTTON_W, Contents, DOCK_PAD, DockParts, Sizes, TRAY_W, layout_dock, layout_sized, stretch};
+use super::motion::{self, Wave};
 use super::lens::{GROWTH, Lens};
 use crate::config::{BarShape, Rgba, StartLogo, StatusItem, TaskbarCfg, Theme, VerticalAlign, resolved_status_order};
 use crate::controls::panel::{battery_color, battery_glyph};
@@ -266,6 +267,83 @@ pub struct TaskCell {
     pub flashing: bool,
 }
 
+/// The sizes of a dock with `BarLook::Dock`, all from how thick it is (DIP).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Big {
+    thick: f32,
+    /// A button along the dock, and its icon.
+    cell: f32,
+    pub icon: f32,
+    pad: f32,
+    radius: f32,
+    /// Between the screen-edge side and the icon: its lower end stays there
+    /// as it grows.
+    base: f32,
+    /// The same to the middle of the running dot.
+    dot: f32,
+    /// The status area next to its usual size.
+    status: f32,
+}
+
+impl Big {
+    pub fn of(thick: f32) -> Big {
+        let k = thick / 64.0;
+        Big { thick, cell: 52.0 * k, icon: 44.0 * k, pad: 10.0 * k, radius: 24.0 * k, base: 12.0 * k, dot: 7.0 * k, status: (1.15 * k).clamp(1.0, 1.4) }
+    }
+
+    /// How far the largest icon stands out of the glass (DIP).
+    fn over(&self) -> f32 {
+        (self.base + self.icon * (1.0 + motion::GROWTH) - self.thick).max(0.0)
+    }
+
+    /// The same while one hops.
+    fn most_over(&self) -> f32 {
+        self.over() + self.icon * motion::HOP + 2.0
+    }
+
+    /// An icon in `cell`, `size` times its usual size and `rise` off its place.
+    fn icon_rect(&self, cell: RectF, side: Side, size: f32, rise: f32) -> RectF {
+        let w = self.icon * size;
+        let out = self.base + rise * self.icon;
+        let mid = centred(cell, w);
+        match side {
+            Side::Bottom => RectF { y: cell.y + cell.h - out - w, ..mid },
+            Side::Top => RectF { y: cell.y + out, ..mid },
+            Side::Left => RectF { x: cell.x + out, ..mid },
+            Side::Right => RectF { x: cell.x + cell.w - out - w, ..mid },
+        }
+    }
+
+    /// The dot of a running app, `d` across.
+    fn dot_rect(&self, cell: RectF, side: Side, d: f32) -> RectF {
+        let mid = centred(cell, d);
+        let at = self.dot - d / 2.0;
+        match side {
+            Side::Bottom => RectF { y: cell.y + cell.h - at - d, ..mid },
+            Side::Top => RectF { y: cell.y + at, ..mid },
+            Side::Left => RectF { x: cell.x + at, ..mid },
+            Side::Right => RectF { x: cell.x + cell.w - at - d, ..mid },
+        }
+    }
+}
+
+/// `r` made longer by `along` at both ends, `inward` towards the middle of
+/// the screen and `outward` to its edge, but not past `screen` (px).
+fn with_room(r: RectI, along: i32, inward: i32, outward: i32, side: Side, screen: RectI) -> RectI {
+    let w = match side {
+        Side::Bottom => RectI { left: r.left - along, right: r.right + along, top: r.top - inward, bottom: r.bottom + outward },
+        Side::Top => RectI { left: r.left - along, right: r.right + along, top: r.top - outward, bottom: r.bottom + inward },
+        Side::Left => RectI { top: r.top - along, bottom: r.bottom + along, left: r.left - outward, right: r.right + inward },
+        Side::Right => RectI { top: r.top - along, bottom: r.bottom + along, left: r.left - inward, right: r.right + outward },
+    };
+    RectI { left: w.left.max(screen.left), top: w.top.max(screen.top), right: w.right.min(screen.right), bottom: w.bottom.min(screen.bottom) }
+}
+
+/// The buttons that grow: they have an icon, not only a sign.
+fn grows(part: BarHit) -> bool {
+    matches!(part, BarHit::Start | BarHit::Search | BarHit::Task(_) | BarHit::More)
+}
+
 /// Whether a dock is to come above other topmost windows: its strip always,
 /// the whole dock only after it has moved.
 fn comes_forward(place: Place, moved: bool) -> bool {
@@ -285,6 +363,16 @@ pub struct Bar {
     pub hits: Vec<(RectF, BarHit)>,
     /// The icons' growth under the pointer.
     pub lens: Lens,
+    /// With the dock's own look: its sizes, the wave of its icons and where
+    /// the pointer is (screen px).
+    pub big: Option<Big>,
+    pub wave: Wave,
+    pub pointer: Option<(i32, i32)>,
+    /// The wave has just run: the glass is where it left it.
+    waved: bool,
+    /// Where the glass is (px, from the window's corner) while the wave runs:
+    /// not on whole pixels, or it would shake.
+    glass: Option<RectF>,
     /// What was last drawn, to draw again as the icons grow.
     scene: Option<BarScene>,
     /// The part the highlight is on, to keep it there as the parts move.
@@ -304,6 +392,8 @@ pub struct Bar {
     dock: Option<RectI>,
     /// The same while it isn't swollen under the pointer.
     rest: Option<RectI>,
+    /// How long its contents are then (DIP).
+    rest_len: f32,
     /// A shrink is animating; the window follows when it ends.
     shrinking: bool,
     /// Where the window takes the pointer, when not all of it (see `clip`).
@@ -445,7 +535,9 @@ impl Bar {
         let full = cfg.width == crate::config::BarWidth::Full;
         let top = cfg.vertical_align == VerticalAlign::Top;
         let (edge, _) = flat(full, gap);
-        let area = geometry::reserve_rect(mon.rect, mon.scale, thick + rest_swell(), edge, side);
+        let big = cfg.is_dock().then(|| Big::of(thick));
+        let more = if big.is_some() { 0.0 } else { rest_swell() };
+        let area = geometry::reserve_rect(mon.rect, mon.scale, thick + more, edge, side);
         let first = geometry::dock_rect(area, mon.scale, thick, edge, thick, side, top);
         let hwnd = create_window(first)?;
         let visual = match IslandVisual::new(dev, hwnd) {
@@ -459,6 +551,12 @@ impl Bar {
         };
         let mut visual = visual;
         visual.set_pace(cfg.speed.pace());
+        if big.is_some() {
+            visual.soften();
+            if let Err(e) = visual.free_content() {
+                log::debug(&format!("taskbar: icons stay inside the glass: {e}"));
+            }
+        }
         // From here, Drop destroys the window.
         let mut bar = Bar {
             hwnd,
@@ -467,6 +565,11 @@ impl Bar {
             parts: DockParts::default(),
             hits: Vec::new(),
             hovered: None, moved: false,
+            big,
+            wave: Wave::default(),
+            pointer: None,
+            waved: false,
+            glass: None,
             lens: Lens::default(),
             scene: None,
             area,
@@ -475,6 +578,7 @@ impl Bar {
             laid: first,
             dock: None,
             rest: None,
+            rest_len: 0.0,
             shrinking: false,
             clipped: None,
             hiding: Hiding::default(),
@@ -482,7 +586,7 @@ impl Bar {
             edge_touched: false,
             side,
             thick,
-            icons: icon_scale(cfg.icon_scale(), thick),
+            icons: big.map_or_else(|| icon_scale(cfg.icon_scale(), thick), |b| b.status),
             gap,
             hang,
             full,
@@ -498,18 +602,86 @@ impl Bar {
     /// change) and puts a drawn dock back in the middle of it.
     pub fn place(&mut self, dev: &RenderDevice) -> Result<()> {
         let s = self.monitor.scale;
-        self.area = geometry::reserve_rect(self.monitor.rect, s, self.thick + rest_swell(), self.edge_gap(), self.side);
+        self.area = geometry::reserve_rect(self.monitor.rect, s, self.thick + self.extra(), self.edge_gap(), self.side);
         // One surface big enough for any size the dock can take.
-        let more = (Lens::full(0.0).swell() * s).ceil();
+        let more = (self.big.map_or_else(|| Lens::full(0.0).swell(), |b| b.most_over()) * s).ceil();
         let (mw, mh) = if self.side.is_vertical() { (more, 0.0) } else { (0.0, more) };
         self.visual.resize_content(dev, self.area.width() as f32 + mw, self.area.height() as f32 + mh)?;
         if self.dock.is_some() {
             self.lens = Lens::default();
-            let dock = self.dock_for(self.parts.len, rest_swell());
+            self.wave = Wave::default();
+            let dock = self.dock_for(self.rest_len, self.extra());
             self.rest = Some(dock);
             self.jump_to(dock)?;
         }
         Ok(())
+    }
+
+    /// What the dock always has over its set thickness (DIP).
+    fn extra(&self) -> f32 {
+        if self.big.is_some() { 0.0 } else { rest_swell() }
+    }
+
+    /// The window for a dock on `dock`: with the dock's own look there is
+    /// room for the wave beside it, for the icons above it, and down to the
+    /// edge it slides into. Windows shows a moved window and what is drawn in
+    /// it a frame apart, so it must not have to move for a wave. `spare` is
+    /// for apps to come, so it seldom moves for them either.
+    fn room(&self, dock: RectI, spare: bool) -> RectI {
+        let Some(b) = self.big.filter(|_| self.hiding.place() == Place::Out) else { return dock };
+        let px = |d: f32| (d * self.monitor.scale).ceil() as i32;
+        let along = b.cell * (motion::most_added() / 2.0 + if spare { 2.0 } else { 0.0 });
+        with_room(dock, px(along), px(b.most_over()), px(self.edge_gap()), self.side, self.monitor.rect)
+    }
+
+    /// Where the dock is for the pointer (screen px): its window may be larger.
+    pub fn body(&self) -> RectI {
+        match self.dock {
+            Some(d) if self.big.is_some() && self.hiding.place() == Place::Out => d,
+            _ => self.rect,
+        }
+    }
+
+    /// The buttons that grow, as (start, length) along the dock (window DIP).
+    fn grow_cells(&self) -> Vec<(f32, f32)> {
+        let p = &self.parts;
+        let all = [Some(p.start), p.search].into_iter().flatten().chain(p.tasks.iter().copied()).chain(p.more);
+        all.filter(|r| has_room(*r)).map(|r| if self.side.is_vertical() { (r.y, r.h) } else { (r.x, r.w) }).collect()
+    }
+
+    /// The wave's next frame; whether there is something to draw.
+    pub fn step(&mut self, dt: f32, pace: f32, animate: bool, zoom: bool) -> bool {
+        if self.big.is_none() {
+            return false;
+        }
+        let along = |(x, y): (i32, i32)| if self.side.is_vertical() { y - self.laid.top } else { x - self.laid.left };
+        let at = self.pointer.filter(|_| zoom).map(|p| along(p) as f32 / self.monitor.scale);
+        let place = at.and_then(|at| motion::place_in(&self.grow_cells(), at));
+        let was = (self.wave.moving(), self.wave.at_rest());
+        self.wave.step(place, pace, animate, dt);
+        was.0 || self.wave.moving() || was.1 != self.wave.at_rest()
+    }
+
+    /// The app on button `task` starts: its icon hops.
+    pub fn hop(&mut self, task: usize) {
+        let before = self.scene.as_ref().map_or(0, |s| usize::from(s.start) + usize::from(s.search));
+        self.wave.hop(before + task);
+    }
+
+    /// Whether a client point (px) is on the dock or on an icon out of it;
+    /// the window is larger with the dock's own look.
+    pub fn is_on(&self, x: i32, y: i32) -> bool {
+        self.big.is_none() || self.pulled_in(x, y).is_some()
+    }
+
+    /// A client point (px) on an icon that stands out of the glass, brought
+    /// back onto its button; None beside the dock.
+    fn pulled_in(&self, x: i32, y: i32) -> Option<(i32, i32)> {
+        let (Some(b), Some(d)) = (self.big, self.dock) else { return Some((x, y)) };
+        let d = region_in(d, self.rect);
+        let over = (b.over() * self.monitor.scale).round() as i32;
+        let near = with_room(d, 0, over, 0, self.side, RectI { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX });
+        near.contains(x, y).then(|| (x.clamp(d.left, d.right - 1), y.clamp(d.top, d.bottom - 1)))
     }
 
     /// Where a dock with contents `len` long goes, swollen by `swell` (DIP).
@@ -523,7 +695,7 @@ impl Bar {
     }
 
     fn radius_dip(&self) -> f32 {
-        flat(self.full, self.gap).1
+        self.big.map_or_else(|| flat(self.full, self.gap).1, |b| b.radius)
     }
 
     fn radius_px(&self) -> f32 {
@@ -586,10 +758,11 @@ impl Bar {
     /// Puts the glass on `dock` at once, the window staying where it is when
     /// it has room (see `settles_in`).
     fn settle(&mut self, dock: RectI) -> Result<()> {
-        if !settles_in(self.rect, dock, self.hiding.place()) {
+        if !settles_in(self.rect, self.room(dock, false), self.hiding.place()) {
             return self.jump_to(dock);
         }
         self.dock = Some(dock);
+        self.glass = None;
         self.shrinking = false;
         let (r, sh) = (self.radius_px(), self.shoulder_px());
         self.visual.set_shape(size_of_rect(dock), offset_in(dock, self.rect), r, self.hang, sh, false)?;
@@ -654,18 +827,28 @@ impl Bar {
         self.dock.map_or(Ok(()), |d| self.jump_to(d))
     }
 
-    pub fn slide_in(&self) -> Result<()> {
-        self.visual.slide(ZERO, 1.0, false)
+    pub fn slide_in(&mut self) -> Result<()> {
+        // It comes from the screen's edge, not from its own.
+        let own = self.big.is_some();
+        if own {
+            self.clip(None);
+        }
+        self.visual.slide(ZERO, 1.0, own)
     }
 
     /// Off to where `hiding` says, coming from `was`.
     pub fn put_away(&mut self, was: Place) -> Result<()> {
         self.lens = Lens::default();
+        self.wave = Wave::default();
+        self.pointer = None;
         if let Some(rest) = self.rest.filter(|r| self.dock.is_some_and(|d| d != *r)) {
             self.jump_to(rest)?;
         }
         let slides = was == Place::Out && self.hiding.place() == Place::Tucked;
         self.tucking = slides;
+        if self.big.is_some() && slides {
+            self.clip(None);
+        }
         self.visual.slide(self.way_out(), 0.0, slides)?;
         match self.dock {
             Some(d) if !slides => self.set_window(d),
@@ -677,9 +860,45 @@ impl Bar {
     fn jump_to(&mut self, dock: RectI) -> Result<()> {
         self.dock = Some(dock);
         self.shrinking = false;
-        self.set_window(dock)?;
+        self.glass = None;
+        let window = self.room(dock, true);
+        self.set_window(window)?;
         let (r, sh) = (self.radius_px(), self.shoulder_px());
-        self.visual.set_shape(size_of_rect(dock), ZERO, r, self.hang, sh, false)
+        self.visual.set_shape(size_of_rect(dock), offset_in(dock, window), r, self.hang, sh, false)?;
+        if window != dock {
+            self.clip(Some(dock));
+        }
+        Ok(())
+    }
+
+    /// Puts the glass around icons that are `len` DIP long in all, at once
+    /// and between whole pixels.
+    fn wave_to(&mut self, dock: RectI, len: f32) -> Result<()> {
+        let rest = self.rest.unwrap_or(dock);
+        if !contains(self.rect, self.room(rest, false)) {
+            let window = self.room(rest, true);
+            self.set_window(window)?;
+        }
+        self.clip(None);
+        self.dock = Some(dock);
+        self.shrinking = false;
+        self.waved = true;
+        let at = offset_in(dock, self.rect);
+        let long = self.dock_len(len) * self.monitor.scale;
+        let mut g = RectF { x: at.x, y: at.y, w: dock.width() as f32, h: dock.height() as f32 };
+        // From the middle, as `dock_rect` has it; from the top where it is there.
+        if self.side.is_vertical() {
+            if !self.top {
+                g.y = (self.area.top + self.area.bottom) as f32 / 2.0 - self.rect.top as f32 - long / 2.0;
+            }
+            g.h = long;
+        } else {
+            g.x = (self.area.left + self.area.right) as f32 / 2.0 - self.rect.left as f32 - long / 2.0;
+            g.w = long;
+        }
+        self.glass = Some(g);
+        let (r, sh) = (self.radius_px(), self.shoulder_px());
+        self.visual.set_shape(Vector2 { x: g.w, y: g.h }, Vector2 { x: g.x, y: g.y }, r, self.hang, sh, false)
     }
 
     /// Springs the dock to `dock` (see the module notes).
@@ -689,6 +908,7 @@ impl Bar {
             return Ok(());
         }
         self.dock = Some(dock);
+        self.glass = None;
         let (r, hang, sh) = (self.radius_px(), self.hang, self.shoulder_px());
         if contains(self.rect, dock) {
             self.shrinking = true;
@@ -711,6 +931,10 @@ impl Bar {
             return self.dock.map_or(Ok(false), |d| self.jump_to(d).map(|_| false));
         }
         if !std::mem::take(&mut self.shrinking) {
+            // Slid in, with nothing under the pointer: only the dock takes it.
+            if self.big.is_some() && self.wave.at_rest() && self.hiding.place() == Place::Out {
+                self.clip(self.dock);
+            }
             return Ok(false);
         }
         let Some(dock) = self.dock else { return Ok(false) };
@@ -772,19 +996,48 @@ impl Bar {
             desktop: scene.desktop,
             status_order: self.status_order,
         };
-        let swell = rest_swell() + bump(&self.lens);
-        let parts = layout_dock(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons);
-        let parts = if self.full { stretch(&parts, span, vertical, self.top) } else { parts };
+        let swell = self.extra() + bump(&self.lens);
+        let parts = match self.big {
+            Some(b) => {
+                self.wave.fit(usize::from(scene.start) + usize::from(scene.search) + scene.tasks.len() + 1);
+                let max = span - b.cell * motion::most_added();
+                let sized = |grown: &dyn Fn(usize) -> f32| layout_sized(self.thick, max, vertical, contents, &Sizes { status: b.status, button: b.cell, pad: b.pad, grown });
+                self.rest_len = sized(&|_| 1.0).len;
+                sized(&|i| self.wave.size(i))
+            }
+            None => {
+                let parts = layout_dock(self.thick + swell, span, vertical, contents, BUTTON_W * self.icons);
+                let parts = if self.full { stretch(&parts, span, vertical, self.top) } else { parts };
+                self.rest_len = parts.len;
+                parts
+            }
+        };
         let dock = self.dock_for(parts.len, swell);
-        let rest = self.dock_for(parts.len, rest_swell());
+        let rest = self.dock_for(self.rest_len, self.extra());
         self.rest = Some(rest);
         let swollen = !self.lens.at_rest() || self.dock.is_some_and(|d| across(d, vertical) != across(rest, vertical));
-        let res = if swollen { self.swell_to(dock, parts.len) } else { self.spring_to(dock) };
+        let res = if self.big.is_some() && !self.wave.at_rest() {
+            self.wave_to(dock, parts.len)
+        } else if std::mem::take(&mut self.waved) {
+            self.settle(dock)
+        } else if self.big.is_some() {
+            // Never on a spring of its own: the icons aren't cut off where the
+            // glass ends, and would stand beside it until it has caught up.
+            match self.dock {
+                Some(d) if d == dock => Ok(()),
+                Some(_) => self.settle(dock),
+                None => self.jump_to(dock),
+            }
+        } else if swollen {
+            self.swell_to(dock, parts.len)
+        } else {
+            self.spring_to(dock)
+        };
         if let Err(e) = res {
             log::debug(&format!("taskbar resize failed: {e}"));
         }
         // Into window coordinates: the window can be larger than the dock.
-        let at = offset_in(dock, self.rect);
+        let at = self.glass.map_or(offset_in(dock, self.rect), |g| Vector2 { x: g.x, y: g.y });
         self.laid = self.rect;
         let (dx, dy) = self.body_start();
         self.parts = parts.moved(at.x / s + dx, at.y / s + dy);
@@ -814,14 +1067,10 @@ impl Bar {
         let (Some(scene), Some(dock)) = (&self.scene, self.dock) else { return };
         let s = self.monitor.scale;
         let at = offset_in(dock, self.rect);
+        let glass = self.glass.unwrap_or(RectF { x: at.x, y: at.y, w: dock.width() as f32, h: dock.height() as f32 });
         let (dx, dy) = self.body_start();
-        let body = RectF {
-            x: at.x / s + dx,
-            y: at.y / s + dy,
-            w: dock.width() as f32 / s - 2.0 * dx,
-            h: dock.height() as f32 / s - 2.0 * dy,
-        };
-        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, radius: self.radius_dip() };
+        let body = RectF { x: glass.x / s + dx, y: glass.y / s + dy, w: glass.w / s - 2.0 * dx, h: glass.h / s - 2.0 * dy };
+        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, radius: self.radius_dip(), big: self.big.map(|b| (b, &self.wave)) };
         let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
         if let Err(e) = res {
             log::debug(&format!("taskbar draw failed: {e}"));
@@ -831,6 +1080,8 @@ impl Bar {
     /// Glides the glass highlight to the part under the pointer (or fades it).
     pub fn show_hover(&mut self, part: Option<BarHit>, theme: &Theme) {
         self.hovered = part;
+        // An icon that grows needs no light behind it.
+        let part = part.filter(|p| self.big.is_none() || !grows(*p));
         let s = self.monitor.scale;
         let vertical = self.side.is_vertical();
         // It glides straight to the size its icon is growing to.
@@ -862,13 +1113,26 @@ impl Bar {
     /// What is under a client point (physical px).
     pub fn hit(&self, x_px: i32, y_px: i32) -> Option<BarHit> {
         let s = self.monitor.scale;
-        hit_at(&self.hits, x_px as f32 / s, y_px as f32 / s)
+        let (x, y) = self.pulled_in(x_px, y_px)?;
+        // Out of the glass there are only icons.
+        hit_at(&self.hits, x as f32 / s, y as f32 / s).filter(|h| (x, y) == (x_px, y_px) || grows(*h))
     }
 
     /// Where a part is on screen (physical px).
     pub fn part_on_screen(&self, part: BarHit) -> Option<RectI> {
         let (r, _) = self.hits.iter().find(|(_, h)| *h == part)?;
-        Some(cell_on_screen(self.laid, *r, self.monitor.scale))
+        let on = cell_on_screen(self.laid, *r, self.monitor.scale);
+        match self.big.filter(|_| grows(part)) {
+            // What opens beside it keeps clear of the icon at its largest.
+            Some(b) => Some(with_room(on, 0, (b.over() * self.monitor.scale).round() as i32, 0, self.side, self.monitor.rect)),
+            None => Some(on),
+        }
+    }
+
+    /// The part under the pointer now: icons grow and move under one that rests.
+    pub fn under_pointer(&self) -> Option<Option<BarHit>> {
+        let (x, y) = self.pointer?;
+        Some(self.hit(x - self.rect.left, y - self.rect.top))
     }
 
     /// How many apps have a button; the rest are under "more".
@@ -1011,6 +1275,8 @@ struct Look<'a> {
     icons: f32,
     /// Its corners (DIP): square while it lies flat.
     radius: f32,
+    /// With the dock's own look: its sizes and the wave.
+    big: Option<(Big, &'a Wave)>,
 }
 
 impl Look<'_> {
@@ -1018,6 +1284,11 @@ impl Look<'_> {
     fn zoom(&self, cell: RectF) -> f32 {
         let (centre, len) = if self.side.is_vertical() { (cell.y + cell.h / 2.0, cell.h) } else { (cell.x + cell.w / 2.0, cell.w) };
         self.icons * self.lens.scale(centre, len)
+    }
+
+    /// With the dock's own look: where the `n`-th icon is, in `cell`.
+    fn big_icon(&self, cell: RectF, n: usize) -> Option<RectF> {
+        self.big.map(|(b, wave)| b.icon_rect(cell, self.side, wave.size(n), wave.rise(n)))
     }
 }
 
@@ -1027,17 +1298,34 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
     // screen; the light follows the corners round and dies away there.
     let (lit, dark) = (rim_point(body, 0.0, 0.0, side), rim_point(body, look.radius, 0.0, side));
     p.fading_stroke(&rim_path(body, look.radius, hair / 2.0, side), hair, RIM, lit, dark);
+    // Which icon of the wave comes next.
+    let mut n = 0;
     if has_room(parts.start) {
-        windows_logo(p, parts.start, logo_colours(scene.start_logo, scene.accent), look.zoom(parts.start));
+        let colours = logo_colours(scene.start_logo, scene.accent);
+        match look.big_icon(parts.start, n) {
+            Some(r) => windows_logo(p, r, colours, r.w * 0.6 / LOGO),
+            None => windows_logo(p, parts.start, colours, look.zoom(parts.start)),
+        }
+        n += 1;
     }
     if let Some(cell) = parts.search {
-        p.icon(GLYPH_SEARCH, cell, SEARCH_ICON * look.zoom(cell), theme.text);
+        match look.big_icon(cell, n) {
+            Some(r) => p.icon(GLYPH_SEARCH, r, r.w * 0.62, theme.text),
+            None => p.icon(GLYPH_SEARCH, cell, SEARCH_ICON * look.zoom(cell), theme.text),
+        }
+        n += 1;
     }
-    for (cell, t) in parts.tasks.iter().zip(&scene.tasks) {
-        task(p, *cell, t, scene.accent, look);
+    for (i, (cell, t)) in parts.tasks.iter().zip(&scene.tasks).enumerate() {
+        match (look.big, look.big_icon(*cell, n + i)) {
+            (Some((b, _)), Some(r)) => big_task(p, *cell, r, t, scene.accent, look, b),
+            _ => task(p, *cell, t, scene.accent, look),
+        }
     }
     if let Some(more) = parts.more {
-        p.icon(GLYPH_MORE, more, ICON * 0.75 * look.icons, theme.text);
+        match look.big_icon(more, n + parts.tasks.len()) {
+            Some(r) => p.icon(GLYPH_MORE, r, r.w * 0.5, theme.text),
+            None => p.icon(GLYPH_MORE, more, ICON * 0.75 * look.icons, theme.text),
+        }
     }
     let faint = Rgba(theme.subtext.0, theme.subtext.1, theme.subtext.2, 0x50);
     let d = parts.divider;
@@ -1130,6 +1418,30 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
         let c = if t.active { accent } else { theme.subtext };
         let pill = pill_rect(cell, side, t.active, zoom);
         p.round_rect(pill, PILL_THICK / 2.0, c);
+    }
+}
+
+/// One app with the dock's own look: its icon at `r`, and a dot while it runs,
+/// in the accent colour for the one in front.
+fn big_task(p: &mut Painter, cell: RectF, r: RectF, t: &TaskCell, accent: Rgba, look: &Look, b: Big) {
+    if t.flashing {
+        p.round_rect(r.inset(-3.0), r.w * 0.26, Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA));
+    }
+    match t.large.as_ref().or(t.icon.as_ref()) {
+        Some(bmp) => p.scaled_image(bmp, r),
+        None => p.icon(GLYPH_APP, r, r.w * 0.7, look.theme.subtext),
+    }
+    if let Some(n) = &t.badge {
+        let st = TextStyle { size: BADGE_TEXT + 1.0, weight: 700, color: Rgba(0xFF, 0xFF, 0xFF, 0xFF), align: Align::Center, ..TextStyle::default() };
+        let r = badge_rect(r, p.text_width(n, &st));
+        p.round_rect(r, BADGE_H / 2.0, BADGE_COLOR);
+        p.text(n, r, &st);
+    }
+    if t.running {
+        const DOT: f32 = 4.0;
+        let c = look.theme.text;
+        let dot = b.dot_rect(cell, look.side, if t.active { DOT + 1.0 } else { DOT });
+        p.round_rect(dot, dot.w / 2.0, if t.active { accent } else { Rgba(c.0, c.1, c.2, 0xD0) });
     }
 }
 
@@ -1699,9 +2011,77 @@ mod tests {
                 desktop: true,
                 desktop_line: true,
             };
-            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS };
+            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, big: None };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);
         });
+    }
+
+    #[test]
+    fn large_icons_grow_away_from_the_screens_edge_and_out_of_the_glass() {
+        let b = Big::of(64.0);
+        for side in [Side::Bottom, Side::Top, Side::Left, Side::Right] {
+            let cell = if side.is_vertical() { RectF { x: 20.0, y: 100.0, w: 64.0, h: 52.0 } } else { RectF { x: 100.0, y: 20.0, w: 52.0, h: 64.0 } };
+            // How far a rect's near and far side are from the dock's edge side.
+            let ends = |r: RectF| match side {
+                Side::Bottom => (84.0 - r.y - r.h, 84.0 - r.y),
+                Side::Top => (r.y - 20.0, r.y + r.h - 20.0),
+                Side::Left => (r.x - 20.0, r.x + r.w - 20.0),
+                Side::Right => (84.0 - r.x - r.w, 84.0 - r.x),
+            };
+            let (rest, full) = (b.icon_rect(cell, side, 1.0, 0.0), b.icon_rect(cell, side, 1.0 + motion::GROWTH, 0.0));
+            assert_eq!((ends(rest), ends(full)), ((12.0, 56.0), (12.0, 78.0)), "{side:?}");
+            assert_eq!(ends(full).1 - 64.0, b.over());
+            let top = ends(b.icon_rect(cell, side, 1.0 + motion::GROWTH, motion::HOP)).1;
+            assert!(top <= 64.0 + b.most_over(), "{side:?}: a hop is never cut off");
+            assert!(ends(b.dot_rect(cell, side, 4.0)).1 < ends(rest).0, "the dot is below its icon");
+        }
+    }
+
+    #[test]
+    fn the_window_has_room_for_the_wave_but_not_past_the_screen() {
+        let screen = RectI { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let dock = RectI { left: 700, top: 1002, right: 1220, bottom: 1066 };
+        assert_eq!(with_room(dock, 80, 46, 14, Side::Bottom, screen), RectI { left: 620, top: 956, right: 1300, bottom: 1080 });
+        assert_eq!(with_room(RectI { left: 20, ..dock }, 80, 46, 14, Side::Bottom, screen).left, 0);
+        let left = RectI { left: 14, top: 300, right: 78, bottom: 800 };
+        assert_eq!(with_room(left, 80, 46, 14, Side::Left, screen), RectI { left: 0, top: 220, right: 124, bottom: 880 });
+    }
+
+    /// The dock's own look, at rest and with the pointer on the fourth icon.
+    #[test]
+    #[ignore = "a picture"]
+    fn picture_big_dock() {
+        use crate::ui::painter::shot;
+        let contents = Contents { search: true, tasks: 6, chevron: true, net: true, sound: true, clock: true, ..Contents::default() };
+        let b = Big::of(64.0);
+        for (name, place, hop) in [("big-dock-rest", None, None), ("big-dock-wave", Some(3.5), None), ("big-dock-hop", Some(5.5), Some(5))] {
+            let mut wave = Wave::default();
+            wave.fit(9);
+            (0..60).for_each(|_| wave.step(place, 1.0, true, 1.0 / 60.0));
+            if let Some(i) = hop {
+                wave.hop(i);
+                (0..18).for_each(|_| wave.step(place, 1.0, true, 1.0 / 60.0));
+            }
+            let parts = layout_sized(64.0, 1200.0, false, contents, &Sizes { status: b.status, button: b.cell, pad: b.pad, grown: &|i| wave.size(i) });
+            let (w, h) = (parts.len.ceil() + 40.0, 64.0 + b.most_over() + 14.0);
+            let body = RectF { x: 20.0, y: h - 78.0, w: parts.len, h: 64.0 };
+            let parts = parts.moved(body.x, body.y);
+            shot::take(name, w as u32, h as u32, |p| {
+                let looks = [('\u{E8B7}', Rgba(0x2F, 0x7C, 0xF6, 0xFF)), ('\u{E774}', Rgba(0x0F, 0x9D, 0x8A, 0xFF)), ('\u{E8D6}', Rgba(0xE8, 0x44, 0x5A, 0xFF)), ('\u{E943}', Rgba(0x6D, 0x5A, 0xE6, 0xFF)), ('\u{E8BD}', Rgba(0x2F, 0xA8, 0x4F, 0xFF)), ('\u{E7FC}', Rgba(0xD9, 0x73, 0x0D, 0xFF))];
+                let tasks = looks.iter().enumerate().map(|(i, (g, c))| {
+                    let pic = shot::app_icon(p, 132, *g, *c);
+                    TaskCell { icon: None, large: Some(pic), badge: (i == 4).then(|| "3".into()), running: i != 3, active: i == 1, flashing: false }
+                }).collect();
+                let theme = Theme::default();
+                p.round_rect(body, b.radius, Rgba(0x0C, 0x0C, 0x0E, 0xF0));
+                let scene = BarScene {
+                    clock: Some(("00:47".into(), "27/12".into())), accent: theme.accent, hover: None, search: true, mic: None, lang: None, start_logo: StartLogo::Accent, start: true,
+                    battery: None, net: Some(Net::Wired), net_rates: None, sound: Some(Sound::of(0.5, false)), quick: false, tasks, tray: Vec::new(), chevron: Some(false), desktop: false, desktop_line: false,
+                };
+                let look = Look { theme: &theme, side: Side::Bottom, lens: Lens::default(), hair: 0.5, icons: b.status, radius: b.radius, big: Some((b, &wave)) };
+                paint(p, &parts, body, &scene, &look);
+            });
+        }
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub struct IslandVisual {
     shape_size: Vector2,
     /// How long its animations take next to the usual ones.
     pace: f32,
+    /// Popups and slides on soft springs (see `soften`).
+    soft: bool,
 }
 
 /// The tabs' part of the content: so much of its top, left or right.
@@ -112,6 +114,13 @@ const HIGHLIGHT_FADE_MS: i64 = 120;
 const POP_SCALE: f32 = 0.92;
 const POP_IN_MS: i64 = 140;
 const POP_OUT_MS: i64 = 120;
+/// The same on soft springs: it comes out of its button, a little past its
+/// size and back, and goes back there without swinging.
+const SOFT_POP_IN: (f32, f32, f32) = (0.35, 0.42, 0.74);
+const SOFT_POP_OUT: (f32, f32, f32) = (0.55, 0.3, 1.0);
+const SOFT_POP_OUT_MS: i64 = 170;
+/// A dock sliding on soft springs: how long it takes (s), how little it swings.
+const SOFT_SLIDE: (f32, f32) = (0.5, 0.84);
 /// The shortest an animation can be.
 const AT_ONCE: TimeSpan = TimeSpan { duration: 10_000 };
 /// Another tab's content: how far it slides (DIP), and how long that and its
@@ -161,6 +170,17 @@ fn spring3(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector3) -> R
     a.SetFinalValue(&IReference::from(v))?;
     a.SetDampingRatio(SPRING_DAMPING)?;
     a.SetPeriod(period(pace))?;
+    Ok(a)
+}
+
+/// A spring that takes `time` seconds for one swing without damping, as
+/// `taskbar::motion::Spring` counts it. Windows' "period" is that over 2 pi:
+/// given the whole swing, a dock took seconds to come out.
+fn spring3_in(c: &windows::UI::Composition::Compositor, time: f32, damping: f32, v: Vector3) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
+    let a = c.CreateSpringVector3Animation()?;
+    a.SetFinalValue(&IReference::from(v))?;
+    a.SetDampingRatio(damping)?;
+    a.SetPeriod(TimeSpan { duration: (time / std::f32::consts::TAU * 10_000_000.0) as i64 })?;
     Ok(a)
 }
 
@@ -283,6 +303,7 @@ impl IslandVisual {
             spinner_on: false,
             shape_size: Vector2 { x: 0.0, y: 0.0 },
             pace: 1.0,
+            soft: false,
         })
     }
 
@@ -307,6 +328,30 @@ impl IslandVisual {
             Some(at) => self.anchor.InsertVector3(&HSTRING::from("at"), at),
             None => Ok(()),
         }
+    }
+
+    /// It pops up and slides on soft springs from here on.
+    pub fn soften(&mut self) {
+        self.soft = true;
+    }
+
+    /// The content is no longer cut off where the island ends, and is drawn
+    /// from the window's corner: icons may grow out of the glass.
+    pub fn free_content(&self) -> Result<()> {
+        let offset = HSTRING::from("Offset");
+        self.content.StopAnimation(&offset)?;
+        self.island.Children()?.Remove(&self.content)?;
+        self.content.SetOffset(Vector3::default())?;
+        self.content.StartAnimation(&offset, &at_once3(&self.dev_compositor, Vector3::default())?)?;
+        self.root.Children()?.InsertAtTop(&self.content)
+    }
+
+    /// Puts all of it at `scale` around `origin` (px, from the window's
+    /// corner), this much there: for a caller that moves it frame by frame.
+    pub fn pose(&self, origin: Vector2, scale: f32, opacity: f32) -> Result<()> {
+        self.root.SetCenterPoint(Vector3 { x: origin.x, y: origin.y, z: 0.0 })?;
+        self.root.SetScale(Vector3 { x: scale, y: scale, z: 1.0 })?;
+        self.root.SetOpacity(opacity)
     }
 
     pub fn set_pace(&mut self, pace: f32) {
@@ -508,7 +553,8 @@ impl IslandVisual {
         let c = &self.dev_compositor;
         let to = Vector3 { x: by.x, y: by.y, z: 0.0 };
         let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation)?;
-        self.root.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, to)?)?;
+        let spring = if self.soft { spring3_in(c, SOFT_SLIDE.0 * self.pace, SOFT_SLIDE.1, to)? } else { spring3(c, self.pace, to)? };
+        self.root.StartAnimation(&HSTRING::from("Offset"), &spring)?;
         self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, opacity, SLIDE_FADE_MS)?)?;
         batch.End()?;
         if notify {
@@ -529,6 +575,18 @@ impl IslandVisual {
     pub fn pop(&self, origin: Vector2, open: bool) -> Result<()> {
         let c = &self.dev_compositor;
         self.root.SetCenterPoint(Vector3 { x: origin.x, y: origin.y, z: 0.0 })?;
+        if self.soft {
+            let at = |s: f32| Vector3 { x: s, y: s, z: 1.0 };
+            let (small, time, damping) = if open { SOFT_POP_IN } else { SOFT_POP_OUT };
+            if open {
+                self.root.SetOpacity(0.0)?;
+                self.root.SetScale(at(small))?;
+            }
+            let to = at(if open { 1.0 } else { small });
+            self.root.StartAnimation(&HSTRING::from("Scale"), &spring3_in(c, time * self.pace, damping, to)?)?;
+            let (seen, ms) = if open { (1.0, POP_IN_MS) } else { (0.0, SOFT_POP_OUT_MS) };
+            return self.root.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, seen, ms)?);
+        }
         let small = Vector3 { x: POP_SCALE, y: POP_SCALE, z: 1.0 };
         if open {
             self.root.SetOpacity(0.0)?;

@@ -105,13 +105,31 @@ impl Default for Contents {
     }
 }
 
+/// How long the parts of a dock are.
+pub struct Sizes<'a> {
+    /// The status area next to its usual size.
+    pub status: f32,
+    /// Start's and each app's button (DIP).
+    pub button: f32,
+    /// Before the first button and after the last part (DIP).
+    pub pad: f32,
+    /// How much larger the n-th button is now (Start counts as one).
+    pub grown: &'a dyn Fn(usize) -> f32,
+}
+
 /// Lays out a dock `thick` DIPs thick that may be at most `max_len` long,
 /// with Start's and the apps' buttons `button` long.
 pub fn layout_dock(thick: f32, max_len: f32, vertical: bool, contents: Contents, button: f32) -> DockParts {
-    let Contents { no_start, search, tasks, tray, chevron, mic, lang, net, net_speed, sound, quick, battery, clock, desktop, status_order } = contents;
     // The status area grows with the apps' icons, so the tray and the rest
     // stay in the same proportion to them.
-    let k = button / BUTTON_W;
+    layout_sized(thick, max_len, vertical, contents, &Sizes { status: button / BUTTON_W, button, pad: DOCK_PAD, grown: &|_| 1.0 })
+}
+
+/// The same with sizes of its own. Which apps fit is decided for buttons that
+/// haven't grown, so that none comes or goes as they do.
+pub fn layout_sized(thick: f32, max_len: f32, vertical: bool, contents: Contents, sizes: &Sizes) -> DockParts {
+    let &Sizes { status: k, button, pad, grown } = sizes;
+    let Contents { no_start, search, tasks, tray, chevron, mic, lang, net, net_speed, sound, quick, battery, clock, desktop, status_order } = contents;
     let (chevron_w, tray_w) = (CHEVRON_W * k, TRAY_W * k);
     let cell = |at: f32, size: f32| {
         if vertical { RectF { x: 0.0, y: at, w: thick, h: size } } else { RectF { x: at, y: 0.0, w: size, h: thick } }
@@ -141,7 +159,7 @@ pub fn layout_dock(thick: f32, max_len: f32, vertical: bool, contents: Contents,
     let tail = divider_len + if chevron { chevron_w } else { 0.0 } + tray_w * tray as f32 + mic_len + lang_len + icons_len + battery_len + clock_len + desktop_len;
     let search_len = if search { button } else { 0.0 };
     let start_len = if no_start { 0.0 } else { button };
-    let fixed = DOCK_PAD + start_len + search_len + tail + DOCK_PAD;
+    let fixed = pad + start_len + search_len + tail + pad;
 
     // When the apps don't fit, keep a slot for "more".
     let (shown, more) = if fixed + button * tasks as f32 <= max_len {
@@ -150,16 +168,17 @@ pub fn layout_dock(thick: f32, max_len: f32, vertical: bool, contents: Contents,
         ((((max_len - fixed - button) / button).floor().max(0.0) as usize).min(tasks), true)
     };
 
-    let mut at = DOCK_PAD;
+    let mut at = pad;
     let mut take = |size: f32| {
         let r = cell(at, size);
         at += size;
         r
     };
-    let start = take(start_len);
-    let search = search.then(|| take(search_len));
-    let task_cells = (0..shown).map(|_| take(button)).collect();
-    let more = more.then(|| take(button));
+    let (searches, apps) = (usize::from(!no_start), usize::from(!no_start) + usize::from(search));
+    let start = take(start_len * grown(0));
+    let search = search.then(|| take(search_len * grown(searches)));
+    let task_cells = (0..shown).map(|i| take(button * grown(apps + i))).collect();
+    let more = more.then(|| take(button * grown(apps + shown)));
     let divider = take(divider_len);
     let mut parts = DockParts { start, search, tasks: task_cells, more, divider, ..DockParts::default() };
     for item in status_order {
@@ -178,7 +197,7 @@ pub fn layout_dock(thick: f32, max_len: f32, vertical: bool, contents: Contents,
         }
     }
     parts.desktop = desktop.then(|| take(desktop_len));
-    parts.len = at + DOCK_PAD;
+    parts.len = at + pad;
     parts
 }
 
@@ -344,6 +363,21 @@ mod tests {
             assert_eq!(p.len, at + DOCK_PAD);
             assert_eq!(p.len, if vertical { 439.0 } else { 519.0 });
         }
+    }
+
+    #[test]
+    fn grown_buttons_push_the_rest_along_but_none_out() {
+        let c = Contents { search: true, tasks: 6, clock: true, ..Contents::default() };
+        let with = |max: f32, grown: &dyn Fn(usize) -> f32| layout_sized(64.0, max, false, c, &Sizes { status: 1.0, button: 52.0, pad: 10.0, grown });
+        let rest = with(1200.0, &|_| 1.0);
+        // The third button is the first app: Start and search come before it.
+        let grown = with(1200.0, &|i| if i == 2 { 1.5 } else { 1.0 });
+        assert_eq!((rest.tasks[0].w, grown.tasks[0].w, grown.tasks[1].w), (52.0, 78.0, 52.0));
+        assert_eq!(grown.tasks[1].x - rest.tasks[1].x, 26.0);
+        assert_eq!(grown.len - rest.len, 26.0);
+        // Just enough room at rest: as many apps when they grow.
+        let tight = with(rest.len, &|_| 1.5);
+        assert!(tight.tasks.len() == 6 && tight.more.is_none());
     }
 
     #[test]

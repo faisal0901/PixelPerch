@@ -390,6 +390,17 @@ impl Host {
         self.tip.update(&self.dev, &self.text, &self.theme, &words, anchor, &mon, self.side);
     }
 
+    /// What a button that grows is called.
+    pub(super) fn app_words(&self, i: usize, part: BarHit) -> Option<String> {
+        Some(match part {
+            BarHit::Task(g) => self.task_tip(i, g),
+            BarHit::Start => tr("Start").into(),
+            BarHit::Search => tr("Search").into(),
+            BarHit::More => tr("More apps").into(),
+            _ => return None,
+        })
+    }
+
     /// The pointer has rested on a part of dock `i`: its tip (and, on a tray
     /// icon, the hover its app may want).
     pub(super) fn on_bar_hover(&mut self, i: usize) {
@@ -401,6 +412,10 @@ impl Host {
         if let BarHit::Task(g) = part
             && self.show_peek(i, g)
         {
+            return;
+        }
+        // With the dock's own look its name is up already.
+        if self.bars[i].big.is_some() && self.tip.is_shown() && self.app_words(i, part).is_some() {
             return;
         }
         let text = match part {
@@ -447,7 +462,8 @@ fn overflow_on_screen(f: &OpenFlyout) -> Vec<RectI> {
     }
     let px = |v: f32| (v * f.flyout.scale()).round() as i32;
     let cells = flyout::overflow_cells(f.tray.len());
-    cells.iter().map(|c| f.flyout.shown_at(*c)).map(|c| RectI { left: win.left + px(c.x), top: win.top + px(c.y), right: win.left + px(c.x + c.w), bottom: win.top + px(c.y + c.h) }).collect()
+    let (left, top) = (win.left + f.flyout.swing, win.top + f.flyout.swing);
+    cells.iter().map(|c| f.flyout.shown_at(*c)).map(|c| RectI { left: left + px(c.x), top: top + px(c.y), right: left + px(c.x + c.w), bottom: top + px(c.y + c.h) }).collect()
 }
 
 /// "Volume 45%", or "Muted".

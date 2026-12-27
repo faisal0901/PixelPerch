@@ -219,6 +219,21 @@ copies ask the newest release for `update-arm64.json`.
   and fades; the bars get it from the config, popups from the thread-local
   `taskbar::pace()`, the zoom from `Lens::step(pace)`.
 
+- **The dock's own look** (`[taskbar] look = "dock"`, this fork's own; `BarLook`):
+  large icons that grow out of the glass in a wave, on glass also with a plain
+  theme (`Config::dock_theme`). Its sizes all come from its thickness (`Big` in
+  `bar.rs`), not from `icons`; along the whole edge (`width = "full"`) it is not
+  used. `motion.rs` has the springs, the wave and the hop of a starting app; they
+  are stepped once per frame of the screen (`Host::wake`, `on_frame`), and no
+  frames are asked for once all is still. The window is larger than the glass
+  (`Bar::room`), as a window that moves for a wave is seen a frame late, so
+  `Bar::rect` is the window and `Bar::body` the dock; the icons are drawn outside
+  the glass's clip (`free_content`), so the glass must always be moved in the same
+  frame as they are, never by a spring of its own. Previews move with their live
+  pictures (`Peek::step`), as Windows draws those by itself. Menus and tips pop on
+  soft springs (`soften`). `live_the_docks_own_look` shows it all and counts the
+  frames; `picture_big_dock` draws it.
+
 - **Hiding Windows' taskbar** (`explorer.rs`): it is set to auto-hide and its
   windows are hidden. What it was before goes into `data\taskbar-hidden.txt`
   *first*, so every way out can restore it: quitting, the next start, and the
@@ -550,6 +565,8 @@ When trying things in the running app on somebody's PC:
   window and read its pixels.
 - Bash heredocs here drop a backslash before `,`, `;` and `u` in some scripts:
   write code with backslashes through the editor, not `cat <<EOF` or `python -c`.
+- **A composition spring's `Period` is not one swing**: that is 2 pi times as long.
+  `spring3_in` takes the whole swing, as `motion::Spring` does.
 - A popup pushed while the island is open, hidden or paused is dropped. One that
   must be seen says so in `PopupKind::can_wait` and is shown afterwards.
 - A character outside the basic plane (an emoji) comes as two `WM_CHAR`s;
@@ -698,6 +715,8 @@ The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
 
 ## Not proven yet
 
+- The dock's own look at the top, left and right was only seen not to crash, and
+  never with two screens or at another scale than 100%.
 - Game mode's FPS were heard from one DirectX game (Roblox, a steady 60); D3D9,
   Vulkan and OpenGL games were only tested as logic.
 - The whole PC's watts (`total_power`) were never held against a meter.

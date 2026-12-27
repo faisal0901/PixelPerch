@@ -29,6 +29,7 @@ pub mod jumplist;
 pub mod layout;
 pub mod lang;
 pub mod lens;
+pub mod motion;
 pub mod numkeys;
 pub mod peek;
 mod peekbar;
@@ -50,11 +51,17 @@ thread_local! {
     /// How long the dock's animations take next to the usual ones (see
     /// `BarSpeed`), for the popups it opens.
     static PACE: Cell<f32> = const { Cell::new(1.0) };
+    static SOFT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The dock's animation pace, for a popup's visual.
 pub(super) fn pace() -> f32 {
     PACE.with(Cell::get)
+}
+
+/// Whether popups move on soft springs, as with the dock's own look.
+pub(super) fn soft() -> bool {
+    SOFT.with(Cell::get)
 }
 use std::collections::{HashMap, VecDeque};
 
@@ -72,7 +79,8 @@ use windows::core::w;
 
 use crate::config::{BatteryOpens, Config, TaskbarCfg, Theme};
 use crate::controls::system::send_keys;
-use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
+use crate::ui::glide::Frames;
+use crate::events::{AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_APPBAR, WM_APP_FRAME, WM_APP_NET, WM_APP_NUMBER, WM_APP_PINS, WM_APP_TASKS};
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use crate::layout::RectI;
 use crate::log;
@@ -160,6 +168,7 @@ fn mode_of(t: &TaskbarCfg) -> Option<Mode> {
 fn same_bars(a: &TaskbarCfg, b: &TaskbarCfg) -> bool {
     a.monitors == b.monitors
         && a.shape == b.shape
+        && a.is_dock() == b.is_dock()
         && a.edge == b.edge
         && a.vertical_align == b.vertical_align
         && a.width == b.width
@@ -203,6 +212,8 @@ enum Deferred {
     Notifications(Vec<NotifItem>),
     /// Win and a digit (the app, and whether for a new window).
     Number(usize, bool),
+    /// The screen's next frame, while something moves.
+    Frame,
 }
 
 thread_local! {
@@ -335,6 +346,11 @@ struct Host {
     tip: tip::Tip,
     /// Previews of an app's windows.
     peek: Option<peek::Peek>,
+    /// Previews on their way back into their button.
+    leaving: Vec<peek::Peek>,
+    /// One message a frame while something moves here, when the last one
+    /// was, and whether Windows' animations are on.
+    beat: Option<(Frames, std::time::Instant, bool)>,
     /// Where the pointer was as it came onto the button it is on (screen px).
     aim: Option<(i32, i32)>,
     /// A button crossed on the way to the previews (bar, group): it shows
@@ -399,6 +415,7 @@ fn run(job: Deferred) {
         Deferred::Number(n, new) => slot.iter_mut().for_each(|h| h.on_number(n, new)),
         Deferred::Pins => slot.iter_mut().for_each(Host::on_windows_pins),
         Deferred::Net => slot.iter_mut().for_each(Host::on_net_changed),
+        Deferred::Frame => slot.iter_mut().for_each(Host::on_frame),
     });
 }
 
@@ -429,6 +446,7 @@ fn sync_slot(slot: &mut Option<Host>, cfg: &Config, dev: &RenderDevice, tx: &Eve
 fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     h.cfg = cfg.taskbar.clone();
     PACE.with(|p| p.set(h.cfg.speed.pace()));
+    SOFT.with(|s| s.set(h.cfg.is_dock()));
     for b in &mut h.bars {
         b.visual.set_pace(h.cfg.speed.pace());
         b.set_status_order(&h.cfg.status_order);
@@ -436,7 +454,7 @@ fn sync_in_place(h: &mut Host, cfg: &Config, pins_changed: bool) {
     if pins_changed {
         h.load_pins();
     }
-    h.set_theme(cfg.active_theme());
+    h.set_theme(&cfg.dock_theme());
     h.read_lang();
     h.refresh_tray();
     if h.flyout.as_ref().is_some_and(|f| f.flyout.kind == flyout::FlyoutKind::TrayOverflow && !h.bar_has_tray(f.bar)) {
@@ -522,6 +540,10 @@ pub fn route(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Window(wp.0 as isize)));
             return Some(LRESULT(0));
         }
+        if msg == WM_APP_FRAME {
+            QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Frame));
+            return Some(LRESULT(0));
+        }
         if msg == WM_APP_NET {
             QUEUE.with_borrow_mut(|q| q.push_back(Deferred::Net));
             return Some(LRESULT(0));
@@ -557,13 +579,14 @@ impl Host {
     /// Windows' bar given back) when no bar could be made.
     fn start(mode: Mode, cfg: &Config, dev: &RenderDevice, tx: &EventSender) -> Option<Host> {
         PACE.with(|p| p.set(cfg.taskbar.speed.pace()));
+        SOFT.with(|s| s.set(cfg.taskbar.is_dock()));
         let windows_side = explorer::windows_side();
         let mut h = Host {
             mode,
             side: geometry::resolve_side(cfg.taskbar.edge, windows_side),
             windows_side,
             cfg: cfg.taskbar.clone(),
-            theme: cfg.active_theme().clone(),
+            theme: cfg.dock_theme(),
             dev: dev.clone(),
             tx: tx.clone(),
             text: TextCache::default(),
@@ -605,6 +628,8 @@ impl Host {
             tray_view: traybar::TrayView::default(),
             tip: tip::Tip::default(),
             peek: None,
+            leaving: Vec::new(),
+            beat: None,
             aim: None,
             aim_wait: None,
             badges: badges::Badges::default(),
@@ -670,7 +695,7 @@ impl Host {
     fn place_tray(&self) {
         let primary = self.bars.iter().find(|b| b.monitor.primary).or(self.bars.first());
         if let (Some(t), Some(b)) = (&self.tray, primary) {
-            t.set_frame(b.rect);
+            t.set_frame(b.body());
         }
     }
 
@@ -694,6 +719,8 @@ impl Host {
         // Previews and the wait before them name a dock by its index, which
         // may be gone (or another one) after the bars are made again.
         self.peek = None;
+        self.leaving.clear();
+        self.beat = None;
         self.aim_wait = None;
         self.hover = None;
         self.press = None;
@@ -875,6 +902,10 @@ impl Host {
         }
         let scene = self.scene(i);
         self.bars[i].draw(&self.dev, &self.text, &self.theme, scene);
+        // An app has come, and grows.
+        if self.bars[i].wave.moving() {
+            self.wake();
+        }
         if self.main_bar() == Some(i) {
             self.publish_tray_rects_for(Some(i));
         }
@@ -1060,6 +1091,8 @@ impl Host {
         self.icons.clear();
         self.flyout = None;
         self.peek = None;
+        self.leaving.clear();
+        self.beat = None;
         self.fading.clear();
         self.redraw_all();
         self.refresh_hiding();
@@ -1169,6 +1202,13 @@ impl Host {
         if b.hiding.place() != Place::Out {
             return;
         }
+        if b.big.is_some() {
+            // `on_message` says where the pointer is; the frames do the rest.
+            if at.is_none() {
+                b.pointer = None;
+            }
+            return self.wake();
+        }
         let next = match at {
             Some(px) if self.cfg.zoom => lens::Lens { at: px as f32 / b.monitor.scale, on: true, ..b.lens },
             _ => lens::Lens { on: false, ..b.lens },
@@ -1191,6 +1231,60 @@ impl Host {
         } else if next.step(self.cfg.speed.pace()).is_none() {
             // Still coming in, the timer paints it.
             self.bars[i].repaint(&self.dev, &self.text, &self.theme);
+        }
+    }
+
+    /// Something is about to move: frames come until all of it is still.
+    fn wake(&mut self) {
+        if self.beat.is_some() || !soft() {
+            return;
+        }
+        if let Some(b) = self.bars.first() {
+            let frames = Frames::start(b.hwnd.0 as isize, WM_APP_FRAME);
+            self.beat = Some((frames, std::time::Instant::now(), crate::ui::hover::animations_on()));
+        }
+    }
+
+    /// The app on button `g` of dock `i` starts.
+    fn hop(&mut self, i: usize, g: usize) {
+        self.bars[i].hop(g);
+        self.wake();
+    }
+
+    /// The screen's next frame: everything goes on by as long as the last one took.
+    fn on_frame(&mut self) {
+        /// After a pause it goes on from where it was, without a leap (s).
+        const LONGEST: f32 = 0.034;
+        let now = std::time::Instant::now();
+        let Some((_, last, animate)) = &mut self.beat else { return };
+        let (dt, animate) = ((now - *last).as_secs_f32().min(LONGEST), *animate);
+        *last = now;
+        let (pace, zoom) = (pace(), self.cfg.zoom);
+        let dragging = self.press.as_ref().is_some_and(drag::Press::is_drag);
+        for i in 0..self.bars.len() {
+            if self.bars[i].hiding.place() != Place::Out || !self.bars[i].step(dt, pace, animate, zoom) {
+                continue;
+            }
+            self.bars[i].draw_lens(&self.dev, &self.text, &self.theme);
+            if let Some(part) = self.bars[i].under_pointer().filter(|_| !dragging) {
+                self.set_hover(i, part);
+            }
+        }
+        if let Some(p) = &mut self.peek {
+            p.step(dt, pace, animate);
+        }
+        self.leaving.iter_mut().for_each(|p| p.step(dt, pace, animate));
+        self.leaving.retain(|p| !p.gone());
+        if let Some((key, part)) = self.hover
+            && let Some(i) = self.bars.iter().position(|b| b.hwnd.0 as isize == key)
+            && let Some(anchor) = self.bars[i].part_on_screen(part)
+        {
+            self.tip.follow(anchor, &self.bars[i].monitor, self.side, dt, pace, animate);
+        }
+        let busy = self.bars.iter().any(|b| b.wave.moving()) || self.peek.as_ref().is_some_and(peek::Peek::moving) || !self.leaving.is_empty() || self.tip.moving();
+        match &self.beat {
+            Some((frames, ..)) if busy => frames.done(),
+            _ => self.beat = None,
         }
     }
 
@@ -1349,6 +1443,10 @@ impl Host {
             self.check_explorer();
             return Some(LRESULT(0));
         }
+        if msg == WM_APP_FRAME {
+            self.on_frame();
+            return Some(LRESULT(0));
+        }
         // A click leaves the previews to what it opens.
         let clicked = matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP);
         if clicked {
@@ -1416,6 +1514,13 @@ impl Host {
                 // Whatever the pointer is over, its leaving is heard (a part
                 // also asks for the hover; this leaves that be).
                 track_leave(self.bars[i].hwnd, TME_LEAVE);
+                // Its window is larger than the dock while the wave runs.
+                if !self.bars[i].is_on(x, y) {
+                    self.on_bar_left(i);
+                    return Some(LRESULT(0));
+                }
+                let r = self.bars[i].rect;
+                self.bars[i].pointer = Some((r.left + x, r.top + y));
                 self.move_lens(i, Some(if self.side.is_vertical() { y } else { x }));
                 if wp.0 & MK_LBUTTON.0 as usize == 0 {
                     self.press = None;
@@ -1456,6 +1561,7 @@ impl Host {
                 if let Some(BarHit::Task(g)) = self.bars[i].hit(x, y)
                     && let Some(group) = self.bar_groups(i).get(g).cloned()
                 {
+                    self.hop(i, g);
                     self.launch_group(&group);
                 }
             }
@@ -1493,6 +1599,21 @@ impl Host {
         self.flyout.as_ref().map(|f| f.flyout.hwnd.0 as isize)
     }
 
+    /// With the dock's own look the name of an app is there as soon as the
+    /// pointer is, and glides along with it. Whether it is.
+    fn name_part(&mut self, i: usize, part: Option<BarHit>) -> bool {
+        let Some(part) = part.filter(|_| self.bars[i].big.is_some()) else { return false };
+        if self.peek.is_some() || self.flyout.is_some() || self.press.as_ref().is_some_and(drag::Press::is_drag) {
+            return false;
+        }
+        let Some(words) = self.app_words(i, part).filter(|w| !w.trim().is_empty()) else { return false };
+        let Some(anchor) = self.bars[i].part_on_screen(part) else { return false };
+        let mon = self.bars[i].monitor.clone();
+        self.tip.name(&self.dev, &self.text, &self.theme, &words, anchor, &mon, self.side);
+        self.wake();
+        true
+    }
+
     fn set_hover(&mut self, i: usize, part: Option<BarHit>) {
         let key = self.bars[i].hwnd.0 as isize;
         let new = part.map(|p| (key, p));
@@ -1500,7 +1621,9 @@ impl Host {
             return;
         }
         self.hover = new;
-        self.tip.hide();
+        if !self.name_part(i, part) {
+            self.tip.hide();
+        }
         if new.is_some() {
             // Hover tracking ends with each hover: armed again per part.
             track_leave(self.bars[i].hwnd, TME_HOVER | TME_LEAVE);
@@ -1513,6 +1636,10 @@ impl Host {
 /// Asks Windows for `WM_MOUSELEAVE` (and `WM_MOUSEHOVER` with `TME_HOVER`)
 /// on dock window `hwnd`.
 fn track_leave(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+    // A test's pointer is only told, and would be found to be elsewhere.
+    if cfg!(test) {
+        return;
+    }
     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: flags, hwndTrack: hwnd, dwHoverTime: 0 };
     unsafe {
         let _ = TrackMouseEvent(&mut t);
@@ -1654,17 +1781,148 @@ mod tests {
         let (tx, _rx) = EventSender::new(HWND::default());
         let mut cfg = Config::default();
         cfg.taskbar.preview = true;
+        // NP_LOOK=dock: with the dock's own look.
+        cfg.taskbar.look = if std::env::var("NP_LOOK").is_ok_and(|l| l == "dock") { crate::config::BarLook::Dock } else { Default::default() };
         for shape in [BarShape::Notch, BarShape::Island] {
             for hide in [false, true] {
                 for (n, edge) in [Top, Bottom, Left, Top, Right, Top, Bottom].into_iter().enumerate() {
                     cfg.taskbar = TaskbarCfg { shape, edge, autohide: hide, ..cfg.taskbar.clone() };
                     sync(&cfg, &dev, &tx);
                     // Also changed again before it has settled.
+                    HOST.with_borrow_mut(|h| h.as_mut().unwrap().bars[0].hop(0));
                     pump(if n % 2 == 0 { 40 } else { 500 });
                     assert!(HOST.with_borrow(|h| h.as_ref().is_some_and(|h| !h.bars.is_empty())), "{shape:?} {edge:?}");
                 }
             }
         }
+        shutdown();
+    }
+
+    /// The dock's own look over Windows' taskbar, with a pointer it is only told
+    /// of: the wave, previews that come, glide on and go, a hop, and the slide
+    /// into the edge and back. Pictures of the screen go to NP_SHOTS; what is
+    /// printed says how many frames each took. NP_CONFIG: settings to use.
+    /// cargo test live_the_docks_own_look -- --ignored --nocapture
+    #[test]
+    #[ignore = "shows a dock on screen for some seconds and takes pictures of it"]
+    fn live_the_docks_own_look() {
+        use crate::config::{BarLook, BarShape};
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let watch = |ms: u64, see: &mut dyn FnMut(f32)| {
+            let from = std::time::Instant::now();
+            while from.elapsed().as_millis() < u128::from(ms) {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                see(from.elapsed().as_secs_f32() * 1000.0);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let wait = |ms| watch(ms, &mut |_| {});
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| crate::config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar = TaskbarCfg { preview: true, enabled: false, look: BarLook::Dock, shape: BarShape::Island, height: 64.0, gap: 14.0, autohide: false, clock: true, ..cfg.taskbar.clone() };
+        let _queue = crate::ui_thread().unwrap();
+        let dev = RenderDevice::new().unwrap();
+        let (tx, _rx) = EventSender::new(HWND::default());
+        sync(&cfg, &dev, &tx);
+        wait(1200);
+        fn host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
+            enter(|h| f(h.as_mut().unwrap())).unwrap()
+        }
+        let take = |name: &str| {
+            let (dock, s) = host(|h| (h.bars[0].dock().unwrap(), h.bars[0].monitor.scale));
+            let px = |d: f32| (d * s) as i32;
+            let r = RectI { left: dock.left - px(120.0), top: dock.top - px(260.0), right: dock.right + px(120.0), bottom: dock.bottom + px(14.0) };
+            let shot = crate::tools::capture::grab(r).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("dock-{name}-{}x{}.raw", r.width(), r.height())), shot.px).unwrap();
+            }
+        };
+        let point_at = |g: Option<usize>| host(|h| {
+            let at = g.and_then(|g| h.bars[0].part_on_screen(BarHit::Task(g))).map(|r| ((r.left + r.right) / 2, r.bottom - 10));
+            h.bars[0].pointer = at;
+            if at.is_none() {
+                h.on_bar_left(0);
+            }
+            h.wake();
+        });
+        // Every new value of `what` for `ms`: when, and how large.
+        let trace = |what: &str, ms: u64, get: &dyn Fn(&Host) -> Option<f32>| {
+            let mut seen: Vec<(f32, f32)> = Vec::new();
+            watch(ms, &mut |t| {
+                if let Some(v) = host(|h| get(h)).filter(|v| seen.last().is_none_or(|l| l.1 != *v)) {
+                    seen.push((t, v));
+                }
+            });
+            let gaps: Vec<f32> = seen.windows(2).map(|w| w[1].0 - w[0].0).collect();
+            let (mid, worst) = (gaps.iter().sum::<f32>() / gaps.len().max(1) as f32, gaps.iter().copied().fold(0.0, f32::max));
+            let most = seen.iter().map(|s| s.1).fold(f32::MIN, f32::max);
+            println!("{what}: {} frames, {mid:.1} ms apart (at most {worst:.1}), up to {most:.3}, ends at {:.3}", seen.len(), seen.last().map_or(0.0, |s| s.1));
+        };
+        take("1-rest");
+        let groups = host(|h| h.bar_groups(0));
+        let with_windows: Vec<usize> = groups.iter().enumerate().filter(|(_, g)| !g.windows.is_empty() && g.windows.len() < 4).map(|(i, _)| i).collect();
+        println!("{} apps, {} with windows", groups.len(), with_windows.len());
+        let first = with_windows.first().copied().unwrap_or(0);
+        point_at(Some(first));
+        wait(60);
+        take("2-growing");
+        trace("wave", 600, &|h| Some(h.bars[0].wave.size(2 + first)));
+        take("3-grown");
+        assert!(host(|h| h.beat.is_none()), "nothing moves, so no frames are asked for");
+        if with_windows.len() > 1 {
+            let last = *with_windows.last().unwrap();
+            assert!(host(|h| h.show_peek(0, first)));
+            wait(70);
+            take("4-coming");
+            trace("previews", 250, &|h| h.peek.as_ref().map(peek::Peek::size_now));
+            take("5-there");
+            point_at(Some(last));
+            assert!(host(|h| h.show_peek(0, last)));
+            wait(80);
+            take("6-gliding");
+            trace("glide", 260, &|h| h.peek.as_ref().map(peek::Peek::middle_now));
+            host(Host::close_peek);
+            wait(50);
+            take("7-going");
+            wait(500);
+            assert!(host(|h| h.leaving.is_empty() && h.peek.is_none()));
+        }
+        host(|h| h.hop(0, first));
+        wait(300);
+        take("8-hop");
+        point_at(None);
+        wait(1200);
+        assert!(host(|h| h.beat.is_none() && h.bars[0].wave.at_rest() && h.bars[0].body() == h.bars[0].dock().unwrap()));
+        take("9-rest-again");
+        host(|h| h.apply_cover(0, true));
+        wait(150);
+        take("10-sliding");
+        wait(1500);
+        take("11-away");
+        // Out again; without a pointer on it, it doesn't stay for long.
+        host(|h| h.call_out(0));
+        wait(80);
+        take("12-coming-back");
+        wait(370);
+        take("13-back");
+        assert!(host(|h| h.bars[0].hiding.place()) == Place::Out);
+        host(|h| h.apply_cover(0, false));
+        wait(900);
+        // The real pointer may have come by.
+        assert!(host(|h| h.bars[0].pointer.is_some() || h.bars[0].body() == h.bars[0].dock().unwrap()));
+        // A menu; it takes the keyboard for a moment.
+        host(|h| h.dock_menu(0, 300, 60));
+        wait(60);
+        take("14-menu-coming");
+        wait(440);
+        take("15-menu");
+        host(Host::close_flyout);
+        wait(80);
+        take("16-menu-going");
+        wait(500);
+        assert!(host(|h| h.fading.is_empty()));
         shutdown();
     }
 

@@ -15,12 +15,14 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
+use super::flyout::{pop_origin, swing_px};
 use super::geometry::{self, Side};
+use super::motion::{Spring, ease};
 use crate::config::{Rgba, Theme};
 use crate::layout::{RectF, RectI};
 use crate::log;
@@ -104,6 +106,21 @@ pub fn hit(cards: &[Card], x: f32, y: f32) -> Option<PeekHit> {
     Some(if cards[i].close.contains(x, y) { PeekHit::Close(i) } else { PeekHit::Open(i) })
 }
 
+/// How previews move on soft springs (seconds, and how little they swing):
+/// out of their button, back into it, and along to another app's.
+const COMING: (f32, f32) = (0.42, 0.74);
+const GOING: (f32, f32) = (0.3, 1.0);
+const GLIDING: (f32, f32) = (0.4, 0.82);
+const SMALL_AT_FIRST: f32 = 0.35;
+const SMALL_AT_LAST: f32 = 0.55;
+const FADE_S: f32 = 0.05;
+const SOFT_RADIUS: f32 = 20.0;
+
+/// `r` at `scale` around `origin`.
+fn around(r: RectF, origin: (f32, f32), scale: f32) -> RectF {
+    RectF { x: origin.0 + (r.x - origin.0) * scale, y: origin.1 + (r.y - origin.1) * scale, w: r.w * scale, h: r.h * scale }
+}
+
 /// A window's live picture; unregistered when dropped.
 struct Thumb(isize);
 
@@ -118,12 +135,14 @@ impl Thumb {
         (s.cx > 0 && s.cy > 0).then_some((s.cx as f32, s.cy as f32))
     }
 
-    /// Shows it at `r` (physical px in the popup).
-    fn place(&self, r: RECT) -> Result<()> {
+    /// Shows it at `r` (physical px in the popup), this much there.
+    fn place(&self, r: RectF, opacity: f32) -> Result<()> {
+        let px = |v: f32| v.round() as i32;
+        let r = RECT { left: px(r.x), top: px(r.y), right: px(r.x + r.w), bottom: px(r.y + r.h) };
         let p = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: r,
-            opacity: 255,
+            opacity: (opacity.clamp(0.0, 1.0) * 255.0) as u8,
             fVisible: BOOL(1),
             fSourceClientAreaOnly: BOOL(0),
             ..Default::default()
@@ -190,8 +209,21 @@ pub struct Peek {
     cards: Vec<Card>,
     visual: IslandVisual,
     scale: f32,
-    /// Dropped before the window they are on.
-    thumbs: Vec<Option<Thumb>>,
+    /// Dropped before the window they are on; each with its place at full
+    /// size (px in the window).
+    thumbs: Vec<Option<(Thumb, RectF)>>,
+    /// The room around the glass in its window (px).
+    swing: i32,
+    /// Where it grows from (px in the window).
+    origin: (f32, f32),
+    size: Spring,
+    /// How far along the dock it still is from its place (px).
+    along: Spring,
+    there: f32,
+    /// Where its window was last put.
+    put: i32,
+    leaving: bool,
+    vertical: bool,
 }
 
 /// What to show and where.
@@ -202,6 +234,9 @@ pub struct PeekOf<'a> {
     pub monitor: &'a MonitorInfo,
     pub side: Side,
     pub windows: Vec<isize>,
+    /// Another app's previews are up, their middle here along the dock
+    /// (screen px): these glide from there.
+    pub from: Option<f32>,
 }
 
 impl Peek {
@@ -211,9 +246,11 @@ impl Peek {
         let (cards, size) = cards(of.windows.len(), of.side.is_vertical());
         let (w, h) = ((size.0 * s).round() as i32, (size.1 * s).round() as i32);
         let rect = geometry::beside(of.anchor, w, h, of.monitor.rect, (DOCK_GAP * s).round() as i32, of.side);
+        let m = swing_px(s);
+        let window = RectI { left: rect.left - m, top: rect.top - m, right: rect.right + m, bottom: rect.bottom + m };
         let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = unsafe {
-            CreateWindowExW(ex, CLASS, w!("PixelPerch previews"), WS_POPUP, rect.left, rect.top, w, h, None, None, Some(GetModuleHandleW(None)?.into()), None)?
+            CreateWindowExW(ex, CLASS, w!("PixelPerch previews"), WS_POPUP, window.left, window.top, window.width(), window.height(), None, None, Some(GetModuleHandleW(None)?.into()), None)?
         };
         let built = (|| {
             let on = BOOL(1);
@@ -224,7 +261,9 @@ impl Peek {
             visual.set_pace(super::pace());
             visual.set_theme(theme)?;
             visual.resize_content(dev, w as f32, h as f32)?;
-            visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: 0.0, y: 0.0 }, RADIUS * s, None, 0.0, false)?;
+            visual.content_from_island();
+            let radius = if super::soft() { SOFT_RADIUS } else { RADIUS };
+            visual.set_shape(Vector2 { x: w as f32, y: h as f32 }, Vector2 { x: m as f32, y: m as f32 }, radius * s, None, 0.0, false)?;
             Ok(visual)
         })();
         let visual = match built {
@@ -252,22 +291,100 @@ impl Peek {
             visual,
             scale: s,
             thumbs: Vec::new(),
+            swing: m,
+            origin: pop_origin(window, of.anchor),
+            size: Spring::at(1.0),
+            along: Spring::at(0.0),
+            there: 1.0,
+            put: 0,
+            leaving: false,
+            vertical: of.side.is_vertical(),
         };
+        if super::soft() {
+            match of.from {
+                Some(from) => peek.along = Spring::between(from - peek.middle(), 0.0),
+                None => (peek.size, peek.there) = (Spring::between(SMALL_AT_FIRST, 1.0), 0.0),
+            }
+        }
         peek.add_pictures();
+        peek.pose();
         Ok(peek)
     }
 
     fn add_pictures(&mut self) {
-        let px = |v: f32| (v * self.scale).round() as i32;
+        let (s, m) = (self.scale, self.swing as f32);
         let one = |(h, c): (&isize, &Card)| {
             let t = Thumb::new(self.hwnd, HWND(*h as *mut _))?;
             let src = t.source_size()?;
             let r = fitted((src.0 / self.scale, src.1 / self.scale), c.picture);
-            let r = RECT { left: px(r.x), top: px(r.y), right: px(r.x + r.w), bottom: px(r.y + r.h) };
-            t.place(r).map_err(|e| log::debug(&format!("taskbar preview failed: {e}"))).ok()?;
-            Some(t)
+            let r = RectF { x: m + r.x * s, y: m + r.y * s, w: r.w * s, h: r.h * s };
+            t.place(r, self.there).map_err(|e| log::debug(&format!("taskbar preview failed: {e}"))).ok()?;
+            Some((t, r))
         };
         self.thumbs = self.windows.iter().zip(&self.cards).map(one).collect();
+    }
+
+    /// Its middle along the dock when it is in its place (screen px).
+    fn middle(&self) -> f32 {
+        let r = self.rect;
+        if self.vertical { (r.top + r.bottom) as f32 / 2.0 } else { (r.left + r.right) as f32 / 2.0 }
+    }
+
+    /// The same now, on its way there.
+    pub fn middle_now(&self) -> f32 {
+        self.middle() + self.along.x
+    }
+
+    /// Back into its button; it goes once `gone`.
+    pub fn leave(&mut self) {
+        self.leaving = true;
+        self.size.to = SMALL_AT_LAST;
+    }
+
+    #[cfg(test)]
+    pub fn size_now(&self) -> f32 {
+        self.size.x
+    }
+
+    pub fn gone(&self) -> bool {
+        self.leaving && self.there <= 0.0
+    }
+
+    pub fn moving(&self) -> bool {
+        self.size.moving() || self.along.moving() || self.there != if self.leaving { 0.0 } else { 1.0 }
+    }
+
+    /// The next frame. Windows draws the pictures itself and knows nothing of
+    /// our springs, so both are put in place here, in the same frame.
+    pub fn step(&mut self, dt: f32, pace: f32, animate: bool) {
+        let (to, (time, damping)) = if self.leaving { (0.0, GOING) } else { (1.0, COMING) };
+        if animate {
+            self.size.step(time * pace, damping, dt, 0.0005);
+            self.along.step(GLIDING.0 * pace, GLIDING.1, dt, 0.4);
+            self.there = ease(self.there, to, FADE_S * pace, dt);
+        } else {
+            (self.size, self.along, self.there) = (Spring::at(self.size.to), Spring::at(0.0), to);
+        }
+        self.pose();
+    }
+
+    fn pose(&mut self) {
+        let origin = Vector2 { x: self.origin.0, y: self.origin.1 };
+        if let Err(e) = self.visual.pose(origin, self.size.x.max(0.01), self.there) {
+            log::debug(&format!("taskbar preview motion failed: {e}"));
+        }
+        for (t, r) in self.thumbs.iter().flatten() {
+            let _ = t.place(around(*r, self.origin, self.size.x), self.there);
+        }
+        let by = self.along.x.round() as i32;
+        if by != self.put {
+            self.put = by;
+            let (x, y) = (self.rect.left - self.swing, self.rect.top - self.swing);
+            let (x, y) = if self.vertical { (x, y + by) } else { (x + by, y) };
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     /// Draws the titles (one per window) and close buttons.
@@ -295,7 +412,7 @@ impl Peek {
 
     /// What is under a client point (physical px).
     pub fn hit(&self, x: i32, y: i32) -> Option<PeekHit> {
-        hit(&self.cards, x as f32 / self.scale, y as f32 / self.scale)
+        hit(&self.cards, (x - self.swing) as f32 / self.scale, (y - self.swing) as f32 / self.scale)
     }
 
     /// Lights up the card, or its close button, under the pointer.
@@ -345,6 +462,15 @@ mod tests {
         assert!(!fits(6, true, 864.0));
         assert!(fits(6, false, 1536.0));
         assert!(!fits(0, false, 1536.0));
+    }
+
+    #[test]
+    fn a_picture_shrinks_into_the_button_with_its_frame() {
+        let r = RectF { x: 20.0, y: 30.0, w: 200.0, h: 100.0 };
+        let button = (120.0, 180.0);
+        assert_eq!(around(r, button, 1.0), r);
+        assert_eq!(around(r, button, 0.5), RectF { x: 70.0, y: 105.0, w: 100.0, h: 50.0 });
+        assert_eq!(around(r, button, 0.0), RectF { x: 120.0, y: 180.0, w: 0.0, h: 0.0 });
     }
 
     #[test]
