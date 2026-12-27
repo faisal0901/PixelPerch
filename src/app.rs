@@ -263,6 +263,8 @@ pub struct App {
     stood_in: bool,
     tray: Tray,
     taskbar_created: u32,
+    /// Whether game mode was on when the island last looked.
+    in_game: bool,
     /// Single-instance mutex; released early on Restart.
     mutex: HANDLE,
 }
@@ -451,6 +453,7 @@ fn idle_fit_scaled(w: f32, tw: f32, dw: f32, mark: f32, gap: f32, pad: f32) -> (
 fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
     match id {
         PanelId::Music => Box::new(MusicPanel::new(tx.clone())),
+        PanelId::Game => Box::new(crate::game::panel::GamePanel::new(tx)),
         PanelId::Ai => Box::new(crate::agent::panel::AgentPanel::new()),
         PanelId::Calendar => Box::new(crate::calendar::panel::CalendarPanel::new(tx)),
         PanelId::Todo => Box::new(crate::todo::panel::TodoPanel::new()),
@@ -610,6 +613,7 @@ impl App {
             stood_in: false,
             tray,
             taskbar_created,
+            in_game: false,
             mutex,
         };
         app.resize_content()?;
@@ -704,6 +708,7 @@ impl App {
     /// Asks Windows for the keys in the settings.
     fn update_hotkeys(&mut self) {
         let hwnd = self.hwnd();
+        crate::game::panel::set_key(self.cfg.current.game.key);
         let mut refused = Vec::new();
         for job in JOBS {
             let has = |id| self.panels.iter().any(|p| p.id() == id);
@@ -711,6 +716,7 @@ impl App {
                 Job::Search if has(PanelId::Search) => self.cfg.current.search.key,
                 Job::Screenshot if has(PanelId::Tools) => self.cfg.current.screenshots.key,
                 Job::ToggleIsland => self.cfg.current.island.key,
+                Job::Game if has(PanelId::Game) => self.cfg.current.game.key,
                 _ => Default::default(),
             };
             if !self.hotkeys.set(hwnd, job, key) {
@@ -996,8 +1002,40 @@ impl App {
         self.panels.iter().any(|p| p.live().is_some())
     }
 
+    /// The numbers to show while game mode is on.
+    fn game(&self) -> Option<crate::game::meter::Reading> {
+        self.panels.iter().find_map(|p| p.game())
+    }
+
+    /// Game mode by its key.
+    fn toggle_game(&mut self) {
+        let toggle = Action::Game(crate::game::panel::GameAction::Toggle);
+        let hwnd = self.tx.hwnd();
+        for p in self.panels.iter_mut().filter(|p| p.id() == PanelId::Game) {
+            let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd, dev: &self.dev };
+            p.on_action(&toggle, &mut ctx);
+        }
+        self.sync_game();
+        self.redraw();
+    }
+
+    /// Game mode was switched: the island may stay over a game, or no longer.
+    fn sync_game(&mut self) {
+        let on = self.game().is_some();
+        if on == self.in_game {
+            return;
+        }
+        self.in_game = on;
+        self.update_foreground_watch();
+        self.on_foreground();
+        self.refresh_rest();
+    }
+
     /// The size the island takes while closed.
     fn rest_size(&self) -> SizeClass {
+        if self.in_game {
+            return SizeClass::Game;
+        }
         let island = &self.cfg.current.island;
         // The thin line is for music alone: an agent's steps are there to be read.
         let agent = crate::panels::agent_live(&self.panels).is_some();
@@ -1243,6 +1281,15 @@ impl App {
                         return stand::draw_clock(p, full, &time, countdown.is_some(), dot, clock_scale);
                     }
                     draw_idle(p, full, &theme, date, dot, countdown, clock_scale);
+                }
+                SizeClass::Game => {
+                    if let Some(r) = panels.iter().find_map(|p| p.game()) {
+                        let time = clock::clock_text().0;
+                        match side {
+                            IslandSide::Top => crate::game::panel::draw_closed(p, full, &theme, &time, &r),
+                            _ => crate::game::panel::draw_standing(p, full, &theme, &time, &r),
+                        }
+                    }
                 }
                 SizeClass::Level | SizeClass::Popup | SizeClass::Ask if popup_kind.is_some() => match &popup_kind {
                     Some(PopupKind::Ask(q)) => {
@@ -1939,6 +1986,7 @@ impl App {
             self.redraw();
         }
         self.glide_request();
+        self.sync_game();
     }
 
     pub fn on_event(&mut self, e: AppEvent) {
@@ -2032,6 +2080,7 @@ impl App {
             | AppEvent::Notifications(_)
             | AppEvent::NotificationAccess(_)
             | AppEvent::Agent(_)
+            | AppEvent::Game(_)
             | AppEvent::Controls(_) => self.route_to_panels(&e),
             AppEvent::Volume { .. }
             | AppEvent::MicMuted(_)
@@ -2147,6 +2196,8 @@ impl App {
             self.panels = arrange_panels(&new_order, old, &self.tx);
             self.active = active_id.and_then(|id| self.panels.iter().position(|p| p.id() == id)).unwrap_or(0);
         }
+        // Its tab may have been switched off, and game mode with it.
+        self.in_game = self.game().is_some();
         self.update_foreground_watch();
         self.tell_tabs();
         let hwnd = self.tx.hwnd();
@@ -2226,7 +2277,7 @@ impl App {
     /// Foreground hooks run only when something depends on them.
     fn update_foreground_watch(&self) {
         let i = &self.cfg.current.island;
-        if i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || taskbar::enabled() {
+        if self.in_game || i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || taskbar::enabled() {
             foreground::start(self.hwnd());
         } else {
             foreground::stop();
@@ -2237,6 +2288,9 @@ impl App {
         let cfg = &self.cfg.current.island;
         let screen = self.monitor.rect;
         let (fullscreen, maximized) = foreground::screen_state(&foreground::app_windows(screen), screen);
+        if self.in_game {
+            return crate::presence::presence_in_game(fullscreen);
+        }
         presence(fullscreen, maximized, cfg)
     }
 
@@ -2823,6 +2877,7 @@ impl App {
                     Some(Job::Search) if self.picker.is_none() => self.toggle_search(),
                     Some(Job::Screenshot) => self.take_shot(false),
                     Some(Job::ToggleIsland) if self.picker.is_none() => self.toggle_island(),
+                    Some(Job::Game) => self.toggle_game(),
                     _ => {}
                 }
                 Some(LRESULT(0))
@@ -3425,6 +3480,76 @@ mod tests {
         }
     }
 
+    /// Game mode by its key: the closed island takes the numbers' size, the
+    /// power plan changes, and both go back. Pictures of the screen go to
+    /// NP_SHOTS. NP_CONFIG: settings to use.
+    #[test]
+    #[ignore = "opens an island for some seconds, switches the power plan and takes pictures of the screen"]
+    fn live_game_mode() {
+        use crate::game::power::{self, Mode};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_HOTKEY};
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.panels = vec!["game".into(), "widgets".into()];
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key, cfg.game.key) = Default::default();
+        let before = power::active().unwrap();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App) };
+        let wait = |ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let take = |name: &str| {
+            let r = app().target_rect;
+            let shot = tools::capture::grab(RectI { left: r.left - 12, top: r.top, right: r.right + 12, bottom: r.bottom + 12 }).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("live-{name}-{}x{}.raw", r.width() + 24, r.height() + 12)), shot.px).unwrap();
+            }
+        };
+        let key = || unsafe { SendMessageW(hwnd, WM_HOTKEY, Some(WPARAM(Job::Game as usize)), Some(LPARAM(0))) };
+        wait(800);
+        let rest = app().size;
+        key();
+        wait(3000);
+        take("1-on");
+        assert_eq!((app().size, power::active().and_then(Mode::of)), (SizeClass::Game, Some(Mode::Performance)));
+        // Over a game only the presence is another: the numbers stay.
+        app().presence = Presence::FullscreenClock;
+        assert_eq!(app().rest_size(), SizeClass::Game);
+        app().presence = Presence::Normal;
+        app().active = 0;
+        app().open_from_closed();
+        app().held_until = Some(u64::MAX);
+        wait(2500);
+        take("2-tab");
+        app().held_until = None;
+        app().collapse();
+        wait(900);
+        assert_eq!(app().size, SizeClass::Game);
+        key();
+        wait(1500);
+        assert_eq!((app().size, power::active()), (rest, Some(before)));
+        // Ended while it is on: the plan goes back all the same.
+        key();
+        wait(1000);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        assert_eq!(power::active(), Some(before));
+    }
+
     /// Two questions of an agent on the closed island: the first is allowed on
     /// the card, the second is left alone until it is a line, then opened and
     /// refused in the chat. Pictures of the screen go to NP_SHOTS. Claude Code
@@ -3804,7 +3929,7 @@ mod tests {
         };
         flush();
         println!("flushed: {}", memory());
-        for id in [PanelId::Notes, PanelId::Music, PanelId::Search, PanelId::Ai, PanelId::Calendar, PanelId::Widgets, PanelId::Wallpapers, PanelId::Tools, PanelId::Shelf, PanelId::TaskMgr, PanelId::ScreenTime, PanelId::Clipboard, PanelId::Notifications, PanelId::Controls] {
+        for id in [PanelId::Notes, PanelId::Music, PanelId::Game, PanelId::Search, PanelId::Ai, PanelId::Calendar, PanelId::Widgets, PanelId::Wallpapers, PanelId::Tools, PanelId::Shelf, PanelId::TaskMgr, PanelId::ScreenTime, PanelId::Clipboard, PanelId::Notifications, PanelId::Controls] {
             for _ in 0..40 {
                 open();
                 app().select_tab(PanelId::Todo);

@@ -1,0 +1,626 @@
+//! The Game tab: the switch for game mode, the three modes and the numbers,
+//! and what the closed island shows while game mode is on (`draw_closed`).
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use windows::core::GUID;
+
+use super::fps::{self, Access};
+use super::meter::{Meter, News, Reading};
+use super::power::{self, MODES, Mode};
+use crate::config::{Rgba, Theme, data_dir};
+use crate::events::{AppEvent, EventSender};
+use crate::layout::RectF;
+use crate::panels::{Ctx, Panel, PanelId};
+use crate::popups::PopupKind;
+use crate::settings::widgets::switch;
+use crate::ui::hit::{Action, HitRegion};
+use crate::ui::painter::{Align, Painter, TextStyle};
+use crate::{kept, log, net};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GameAction {
+    /// Game mode on or off (also by its key).
+    Toggle,
+    Mode(Mode),
+    /// Asks the administrator, so that FPS can be counted.
+    AllowFps,
+}
+
+const GAP: f32 = 8.0;
+const HEAD_H: f32 = 34.0;
+const MODE_H: f32 = 58.0;
+const TILE_H: f32 = 64.0;
+const HINT_H: f32 = 14.0;
+const BUTTON_H: f32 = 24.0;
+const C_GPU: Rgba = Rgba(0x5C, 0xE0, 0x8A, 0xFF);
+const C_HOT: Rgba = Rgba(0xFF, 0x9F, 0x0A, 0xFF);
+/// From here on a temperature is orange: near where they slow themselves down.
+const CPU_HOT: f32 = 85.0;
+const GPU_HOT: f32 = 80.0;
+/// Text on the accent colour.
+const INK: Rgba = Rgba(0x10, 0x10, 0x12, 0xFF);
+const NOTHING: &str = "–";
+
+/// Kept while game mode is on: after a crash the plan goes back too.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    /// The plan that was in use before; there only while game mode is on.
+    before: Option<String>,
+    /// The mode it was last used with.
+    mode: Option<String>,
+}
+
+fn file() -> PathBuf {
+    data_dir().join("game.json")
+}
+
+pub struct GamePanel {
+    tx: EventSender,
+    on: bool,
+    open: bool,
+    /// The plan game mode took the place of.
+    before: Option<GUID>,
+    /// What game mode starts with.
+    wanted: Mode,
+    /// The mode in use.
+    mode: Option<Mode>,
+    meter: Option<Meter>,
+    reading: Reading,
+    /// Windows' question is on the screen.
+    asking: bool,
+    trouble: Option<String>,
+}
+
+/// Switches on a thread, one after the other; of several clicks the last counts.
+fn switch_plan(tx: &EventSender, job: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static TURN: Mutex<()> = Mutex::new(());
+    let mine = LAST.fetch_add(1, Ordering::SeqCst) + 1;
+    let tx = tx.clone();
+    net::spawn("power-plan", move || {
+        let _turn = TURN.lock();
+        if LAST.load(Ordering::SeqCst) == mine {
+            tx.send(AppEvent::Game(News::Switched(job())));
+        }
+    });
+}
+
+impl GamePanel {
+    pub fn new(tx: &EventSender) -> GamePanel {
+        let kept: Kept = kept::load(&file());
+        let wanted = kept.mode.as_deref().and_then(|t| MODES.into_iter().find(|m| m.title() == t)).unwrap_or(Mode::Performance);
+        let panel = GamePanel {
+            tx: tx.clone(),
+            on: false,
+            open: false,
+            before: None,
+            wanted,
+            mode: None,
+            meter: None,
+            reading: Reading::default(),
+            asking: false,
+            trouble: None,
+        };
+        // It ended without switching game mode off.
+        if let Some(plan) = kept.before.as_deref().and_then(power::from_text) {
+            switch_plan(tx, move || power::restore(plan));
+            panel.keep();
+        }
+        panel
+    }
+
+    fn keep(&self) {
+        let kept = Kept { before: self.before.map(power::text_of), mode: Some(self.wanted.title().into()) };
+        if let Err(e) = kept::save(&file(), &kept) {
+            log::debug(&format!("game.json: {e}"));
+        }
+    }
+
+    /// Measures while somebody looks.
+    fn measure(&mut self) {
+        if !self.on && !self.open {
+            self.meter = None;
+        } else if self.meter.is_none() {
+            self.meter = Some(Meter::start(self.tx.clone()));
+        }
+    }
+
+    fn toggle(&mut self) {
+        self.on = !self.on;
+        if self.on {
+            self.before = power::active();
+            // Written first: whatever happens next, the plan can go back.
+            self.keep();
+            self.pick(self.wanted);
+        } else if let Some(plan) = self.before.take() {
+            self.mode = Mode::of(plan);
+            switch_plan(&self.tx, move || power::restore(plan));
+            self.keep();
+        }
+        self.measure();
+    }
+
+    fn pick(&mut self, mode: Mode) {
+        self.mode = Some(mode);
+        if self.on && self.wanted != mode {
+            self.wanted = mode;
+            self.keep();
+        }
+        switch_plan(&self.tx, move || power::set(mode));
+    }
+
+    fn allow_fps(&mut self) {
+        if self.asking || crate::store::STORE {
+            return;
+        }
+        let Some(sid) = fps::user_sid() else { return };
+        self.asking = true;
+        let tx = self.tx.clone();
+        // It waits for the user's answer.
+        net::spawn("allow-fps", move || {
+            let answer = crate::setup::identity::as_admin(&format!("{} {sid}", crate::setup::ALLOW_FPS));
+            tx.send(AppEvent::Game(News::Asked(answer == crate::setup::identity::Outcome::Done)));
+        });
+    }
+}
+
+impl Drop for GamePanel {
+    /// The app ends, or the tab was switched off.
+    fn drop(&mut self) {
+        if let Some(plan) = self.before.take() {
+            if let Err(e) = power::restore(plan) {
+                log::debug(&format!("power plan: {e}"));
+                return;
+            }
+            self.keep();
+        }
+    }
+}
+
+fn faint(c: Rgba, a: u8) -> Rgba {
+    Rgba(c.0, c.1, c.2, a)
+}
+
+fn percent(v: Option<f32>) -> String {
+    v.map_or(NOTHING.into(), |v| format!("{v:.0}%"))
+}
+
+fn degrees(v: Option<f32>) -> String {
+    v.map_or(NOTHING.into(), |v| format!("{v:.0}°"))
+}
+
+fn frames(v: Option<f32>) -> String {
+    v.map_or(NOTHING.into(), |v| format!("{v:.0}"))
+}
+
+fn watts(v: Option<f32>) -> String {
+    v.map_or(NOTHING.into(), |v| format!("{v:.0} W"))
+}
+
+/// The whole PC's: marked as about right, nothing measures it.
+fn about(v: Option<f32>) -> String {
+    v.map_or(NOTHING.into(), |v| format!("±{v:.0} W"))
+}
+
+fn fan(v: Option<f32>) -> String {
+    match v {
+        // Cards let their fans stand still while they are cool.
+        Some(v) if v < 1.0 => "Kipas GPU diam".into(),
+        Some(v) => format!("Kipas GPU {v:.0} RPM"),
+        None => String::new(),
+    }
+}
+
+/// One piece of the closed island's line: what it says, and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ink {
+    Bold,
+    Soft,
+    Hot,
+}
+
+/// The closed island's line in groups: time, FPS, CPU, GPU, the whole PC's
+/// watts. A temperature or power nobody measures is left out.
+fn line(time: &str, r: &Reading) -> Vec<Vec<(String, Ink)>> {
+    let part = |name: &str, load, temp: Option<f32>, hot| {
+        let mut v = vec![(name.to_string(), Ink::Soft), (percent(load), Ink::Bold)];
+        if temp.is_some() {
+            v.push((degrees(temp), if temp >= Some(hot) { Ink::Hot } else { Ink::Bold }));
+        }
+        v
+    };
+    let mut all = vec![
+        vec![(time.to_string(), Ink::Bold)],
+        vec![(frames(r.fps), Ink::Bold), ("FPS".into(), Ink::Soft)],
+        part("CPU", r.cpu, r.cpu_temp, CPU_HOT),
+        part("GPU", r.gpu, r.gpu_temp, GPU_HOT),
+    ];
+    all.extend(r.total_power().map(|w| vec![(about(Some(w)), Ink::Bold)]));
+    all
+}
+
+/// The closed island in game mode: one line, smaller when it is too long.
+pub fn draw_closed(p: &mut Painter, area: RectF, theme: &Theme, time: &str, r: &Reading) {
+    const PAD: f32 = 14.0;
+    const INNER: f32 = 4.0;
+    const BETWEEN: f32 = 12.0;
+    let style = |ink: Ink, k: f32| {
+        let (weight, color) = match ink {
+            Ink::Bold => (600, theme.text),
+            Ink::Soft => (400, theme.subtext),
+            Ink::Hot => (600, C_HOT),
+        };
+        // Digits of one width: the line doesn't shake as they change.
+        TextStyle { size: 12.5 * k, weight, color, mono: ink != Ink::Soft, ..TextStyle::default() }
+    };
+    let groups = line(time, r);
+    let widths = |p: &Painter, k: f32| -> Vec<Vec<f32>> { groups.iter().map(|g| g.iter().map(|(s, ink)| p.text_width(s, &style(*ink, k)).ceil() + 1.0).collect()).collect() };
+    let room = area.w - 2.0 * PAD;
+    let gaps: f32 = groups.iter().map(|g| (g.len() - 1) as f32 * INNER).sum();
+    let least = gaps + BETWEEN * (groups.len() - 1) as f32;
+    let all: f32 = widths(p, 1.0).iter().flatten().sum();
+    let k = ((room - least) / all).min(1.0);
+    let widths = widths(p, k);
+    let used: f32 = widths.iter().flatten().sum::<f32>() + gaps;
+    let between = (room - used) / (groups.len() - 1) as f32;
+    let mut x = area.x + PAD;
+    for (group, ws) in groups.iter().zip(&widths) {
+        for ((s, ink), w) in group.iter().zip(ws) {
+            p.text(s, RectF { x, w: *w, ..area }, &style(*ink, k));
+            x += w + INNER;
+        }
+        x += between - INNER;
+    }
+}
+
+/// The same at a side of the screen: one below the other.
+pub fn draw_standing(p: &mut Painter, body: RectF, theme: &Theme, time: &str, r: &Reading) {
+    const ROW: f32 = 15.0;
+    const NAME: f32 = 11.0;
+    const BETWEEN: f32 = 8.0;
+    // No room for AM or PM.
+    let mut groups = line(time.split(' ').next().unwrap_or_default(), r);
+    // Names stand above their numbers.
+    groups.iter_mut().for_each(|g| g.sort_by_key(|(_, ink)| *ink != Ink::Soft));
+    let height = |ink: Ink| if ink == Ink::Soft { NAME } else { ROW };
+    let all: f32 = groups.iter().flatten().map(|(_, ink)| height(*ink)).sum::<f32>() + BETWEEN * (groups.len() - 1) as f32;
+    let mut y = body.y + ((body.h - all) / 2.0).round();
+    for g in &groups {
+        for (s, ink) in g {
+            let (size, weight, color) = match ink {
+                Ink::Bold => (12.0, 600, theme.text),
+                Ink::Soft => (9.0, 400, theme.subtext),
+                Ink::Hot => (12.0, 600, C_HOT),
+            };
+            p.text(s, RectF { y, h: height(*ink), ..body }, &TextStyle { size, weight, color, align: Align::Center, ..TextStyle::default() });
+            y += height(*ink);
+        }
+        y += BETWEEN;
+    }
+}
+
+/// What the line below the numbers says: what is missing, else the key.
+fn hint(r: &Reading, measured: bool, trouble: Option<&str>, key: &str, short: bool) -> String {
+    if let Some(t) = trouble {
+        return t.into();
+    }
+    if measured && r.cpu_temp.is_none() {
+        return "Suhu CPU dan watt butuh MSI Afterburner".into();
+    }
+    let estimate = r.total_power().map(|_| "Total PC itu perkiraan".to_string());
+    let key = (!key.is_empty()).then(|| format!("{key}: nyala atau mati dari dalam game"));
+    match (estimate, key) {
+        // One of them where there is little room.
+        (Some(e), _) if short => e,
+        (Some(e), Some(k)) => format!("{e}. {k}"),
+        (e, k) => e.or(k).unwrap_or_default(),
+    }
+}
+
+impl GamePanel {
+    fn draw_head(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
+        let theme = p.theme.clone();
+        let title = TextStyle { size: 13.5, weight: 600, color: theme.text, ..TextStyle::default() };
+        let words = TextStyle { size: 11.0, color: theme.subtext, ..TextStyle::default() };
+        let text = RectF { x: r.x + 2.0, w: r.w - 60.0, h: 18.0, ..r };
+        p.text("Mode game", text, &title);
+        p.text("Angka tampil di pil, juga di atas game", RectF { y: r.y + 18.0, h: 15.0, ..text }, &words);
+        switch(p, r.x + r.w - 2.0, r.y + r.h / 2.0, self.on);
+        hits.push(HitRegion { rect: r, action: Action::Game(GameAction::Toggle), drag: false });
+    }
+
+    fn draw_mode(&self, p: &mut Painter, r: RectF, m: Mode, hits: &mut Vec<HitRegion>) {
+        let theme = p.theme.clone();
+        let on = self.mode == Some(m);
+        p.round_rect(r, 12.0, if on { theme.accent } else { faint(theme.text, 0x12) });
+        let (ink, soft) = if on { (INK, INK) } else { (theme.text, theme.subtext) };
+        let text = RectF { x: r.x + 12.0, y: r.y + (r.h - 34.0) / 2.0, w: r.w - 20.0, h: 18.0 };
+        p.text(m.title(), text, &TextStyle { size: 13.0, weight: 600, color: ink, ..TextStyle::default() });
+        p.text(m.words(), RectF { y: text.y + 19.0, h: 15.0, ..text }, &TextStyle { size: 11.0, color: soft, ..TextStyle::default() });
+        hits.push(HitRegion { rect: r, action: Action::Game(GameAction::Mode(m)), drag: false });
+    }
+
+    /// The whole PC's power, and the card's fan: the only one that says its speed.
+    fn draw_total(&self, p: &mut Painter, r: RectF) {
+        let color = p.theme.subtext;
+        let inner = tile(p, r, "Total PC");
+        big(p, inner, &about(self.reading.total_power()));
+        p.text(&fan(self.reading.gpu_fan), RectF { y: r.y + r.h - 18.0, h: 13.0, ..inner }, &TextStyle { size: 9.5, color, ..TextStyle::default() });
+    }
+
+    /// CPU or GPU: load large, watts beside it, temperature beside its name, a
+    /// bar below.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_load(&self, p: &mut Painter, r: RectF, name: &str, load: Option<f32>, temp: Option<f32>, power: Option<f32>, hot: f32, c: Rgba) {
+        let theme = p.theme.clone();
+        let inner = tile(p, r, name);
+        let heat = TextStyle { size: 11.0, weight: 600, color: if temp >= Some(hot) { C_HOT } else { theme.text }, align: Align::Right, ..TextStyle::default() };
+        p.text(&degrees(temp), RectF { h: 14.0, ..inner }, &heat);
+        big(p, inner, &percent(load));
+        p.text(&watts(power), RectF { y: inner.y + 18.0, h: 22.0, ..inner }, &TextStyle { size: 11.5, color: theme.text, ..heat });
+        let bar = RectF { y: r.y + r.h - 12.0, h: 4.0, ..inner };
+        p.progress(bar, load.unwrap_or(0.0) / 100.0, c);
+    }
+
+    fn draw_fps(&self, p: &mut Painter, r: RectF, hits: &mut Vec<HitRegion>) {
+        let theme = p.theme.clone();
+        let inner = tile(p, r, "FPS");
+        let below = RectF { y: r.y + 26.0, h: 30.0, ..inner };
+        let words = TextStyle { size: 11.0, color: theme.subtext, ellipsis: false, ..TextStyle::default() };
+        match self.reading.access {
+            // Another program counts them already.
+            _ if self.reading.fps.is_some() => big(p, inner, &frames(self.reading.fps)),
+            Access::Allowed => big(p, inner, NOTHING),
+            Access::Ask if self.asking => p.text("Tunggu jawaban Windows", below, &words),
+            Access::Ask if !crate::store::STORE => {
+                let b = RectF { y: r.y + 29.0, h: BUTTON_H, ..inner };
+                p.round_rect(b, BUTTON_H / 2.0, faint(theme.text, 0x22));
+                p.text("Aktifkan", b, &TextStyle { size: 11.5, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() });
+                hits.push(HitRegion { rect: b, action: Action::Game(GameAction::AllowFps), drag: false });
+            }
+            Access::SignIn => p.text("Sign out Windows lalu masuk lagi", below, &words),
+            Access::Ask | Access::Failed => p.text("Tidak tersedia", below, &words),
+        }
+    }
+}
+
+/// A tile with its name; gives the room inside its sides.
+fn tile(p: &mut Painter, r: RectF, name: &str) -> RectF {
+    let theme = p.theme.clone();
+    p.round_rect(r, 12.0, faint(theme.text, 0x12));
+    let inner = RectF { x: r.x + 12.0, y: r.y + 8.0, w: r.w - 24.0, h: r.h - 8.0 };
+    p.text(name, RectF { h: 14.0, ..inner }, &TextStyle { size: 11.0, color: theme.subtext, ..TextStyle::default() });
+    inner
+}
+
+fn big(p: &mut Painter, inner: RectF, s: &str) {
+    let color = p.theme.text;
+    p.text(s, RectF { y: inner.y + 15.0, h: 26.0, ..inner }, &TextStyle { size: 19.0, weight: 600, color, mono: true, ..TextStyle::default() });
+}
+
+/// Where the head, the modes, the numbers and the line below them go: in rows,
+/// or on an island that stands the modes below each other, the numbers in twos.
+fn places(area: RectF) -> (RectF, [RectF; 3], [RectF; 4], RectF) {
+    let head = RectF { h: HEAD_H, ..area };
+    let top = head.y + HEAD_H + GAP;
+    let (modes, tiles, end) = if crate::layout::stands(area) {
+        // On a low screen the modes give way.
+        let room = area.y + area.h - top - 4.0 * GAP - 2.0 * TILE_H - 4.0 - HINT_H;
+        let m = (room / 3.0).min(MODE_H);
+        let below = top + 3.0 * (m + GAP);
+        let w = (area.w - GAP) / 2.0;
+        let tile = |i: usize| RectF { x: area.x + (i % 2) as f32 * (w + GAP), y: below + (i / 2) as f32 * (TILE_H + GAP), w, h: TILE_H };
+        (std::array::from_fn(|i| RectF { y: top + i as f32 * (m + GAP), h: m, ..area }), std::array::from_fn(tile), below + 2.0 * TILE_H + GAP)
+    } else {
+        let part = |i: usize, n: usize, y: f32, h: f32| {
+            let w = (area.w - (n - 1) as f32 * GAP) / n as f32;
+            RectF { x: area.x + i as f32 * (w + GAP), y, w, h }
+        };
+        let below = top + MODE_H + GAP;
+        (std::array::from_fn(|i| part(i, 3, top, MODE_H)), std::array::from_fn(|i| part(i, 4, below, TILE_H)), below + TILE_H)
+    };
+    (head, modes, tiles, RectF { x: area.x + 2.0, y: end + 4.0, w: area.w - 4.0, h: HINT_H })
+}
+
+impl Panel for GamePanel {
+    fn id(&self) -> PanelId {
+        PanelId::Game
+    }
+
+    fn on_open(&mut self, _ctx: &mut Ctx) {
+        self.open = true;
+        self.mode = power::active().and_then(Mode::of);
+        self.measure();
+    }
+
+    fn on_close(&mut self, _ctx: &mut Ctx) {
+        self.open = false;
+        self.trouble = None;
+        self.measure();
+    }
+
+    fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
+        let theme = p.theme.clone();
+        let (head, modes, [fps, cpu, gpu, total], below) = places(area);
+        self.draw_head(p, head, hits);
+        for (r, m) in modes.into_iter().zip(MODES) {
+            self.draw_mode(p, r, m, hits);
+        }
+        let r = self.reading;
+        self.draw_fps(p, fps, hits);
+        self.draw_load(p, cpu, "CPU", r.cpu, r.cpu_temp, r.cpu_power, CPU_HOT, theme.accent);
+        self.draw_load(p, gpu, "GPU", r.gpu, r.gpu_temp, r.gpu_power, GPU_HOT, C_GPU);
+        self.draw_total(p, total);
+        let key = key_words();
+        p.text(&hint(&r, r.cpu.is_some(), self.trouble.as_deref(), &key, crate::layout::stands(area)), below, &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() });
+    }
+
+    fn on_action(&mut self, a: &Action, _ctx: &mut Ctx) -> bool {
+        let Action::Game(a) = a else { return false };
+        self.trouble = None;
+        match a {
+            GameAction::Toggle => self.toggle(),
+            GameAction::Mode(m) => self.pick(*m),
+            GameAction::AllowFps => self.allow_fps(),
+        }
+        true
+    }
+
+    fn on_event(&mut self, e: &AppEvent, _ctx: &mut Ctx) -> bool {
+        let AppEvent::Game(news) = e else { return false };
+        match news {
+            News::Reading(r) => {
+                // One on its way when the meter was stopped.
+                if self.meter.is_none() || self.reading == *r {
+                    return false;
+                }
+                self.reading = *r;
+                // Switched elsewhere, such as in Windows' own settings.
+                self.mode = r.mode;
+            }
+            News::Switched(Ok(())) => self.mode = power::active().and_then(Mode::of),
+            News::Switched(Err(why)) => {
+                log::debug(&format!("power plan: {why}"));
+                self.mode = power::active().and_then(Mode::of);
+                self.trouble = Some("Windows tidak mau mengganti mode daya".into());
+            }
+            News::Asked(yes) => {
+                self.asking = false;
+                if *yes {
+                    self.reading.access = Access::SignIn;
+                    // The counter asks again, and finds the same.
+                    self.meter = None;
+                    self.measure();
+                } else {
+                    self.trouble = Some("FPS belum aktif: izinnya tidak diberikan".into());
+                }
+            }
+        }
+        true
+    }
+
+    fn take_popups(&mut self) -> Vec<PopupKind> {
+        // In the tab it stands below the numbers.
+        if self.open { Vec::new() } else { self.trouble.take().map(PopupKind::Error).into_iter().collect() }
+    }
+
+    fn game(&self) -> Option<Reading> {
+        self.on.then_some(self.reading)
+    }
+}
+
+/// The key as people write it, for the line below; empty when it is off.
+static KEY: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_key(key: crate::window::hotkeys::Hotkey) {
+    let words = if key == Default::default() { String::new() } else { key.to_string() };
+    if let Ok(mut k) = KEY.lock() {
+        *k = words;
+    }
+}
+
+fn key_words() -> String {
+    KEY.lock().map(|k| k.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::painter::shot;
+
+    fn playing() -> Reading {
+        Reading { cpu: Some(38.4), gpu: Some(97.0), cpu_temp: Some(62.0), gpu_temp: Some(83.0), cpu_power: Some(45.0), gpu_power: Some(165.0), gpu_fan: Some(1450.0), fps: Some(143.7), access: Access::Allowed, mode: Some(Mode::Performance) }
+    }
+
+    fn panel(on: bool, reading: Reading) -> GamePanel {
+        let (tx, _) = EventSender::new(Default::default());
+        GamePanel { tx, on, open: true, before: None, wanted: Mode::Performance, mode: reading.mode, meter: None, reading, asking: false, trouble: None }
+    }
+
+    fn said(time: &str, r: &Reading) -> String {
+        line(time, r).into_iter().map(|g| g.into_iter().map(|(s, _)| s).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn the_closed_island_says_time_fps_load_and_heat() {
+        assert_eq!(said("22:47", &playing()), "22:47 | 144 FPS | CPU 38% 62° | GPU 97% 83° | ±290 W");
+        let none = Reading::default();
+        assert_eq!(said("22:47", &none), "22:47 | – FPS | CPU – | GPU –", "nothing made up");
+    }
+
+    #[test]
+    fn a_fan_that_stands_still_is_not_a_missing_one() {
+        assert_eq!((fan(Some(0.0)).as_str(), fan(Some(1450.4)).as_str(), fan(None).as_str()), ("Kipas GPU diam", "Kipas GPU 1450 RPM", ""));
+        assert_eq!((about(None), watts(Some(44.6))), ("–".to_string(), "45 W".to_string()));
+    }
+
+    #[test]
+    fn only_what_is_hot_is_orange() {
+        let hot = |r: &Reading| line("", r).iter().flatten().filter(|(_, i)| *i == Ink::Hot).map(|(s, _)| s.clone()).collect::<Vec<_>>();
+        assert_eq!(hot(&playing()), ["83°"]);
+        assert_eq!(hot(&Reading { cpu_temp: Some(91.0), gpu_temp: Some(60.0), ..playing() }), ["91°"]);
+        assert!(hot(&Reading::default()).is_empty());
+    }
+
+    #[test]
+    fn the_line_below_says_what_is_missing_first() {
+        let no_heat = Reading { cpu_temp: None, ..playing() };
+        assert!(hint(&no_heat, true, None, "Ctrl+Alt+G", false).contains("Afterburner"));
+        assert!(!hint(&Reading::default(), false, None, "Ctrl+Alt+G", false).contains("Afterburner"), "nothing was read yet");
+        assert_eq!(hint(&playing(), true, None, "Ctrl+Alt+G", false), "Total PC itu perkiraan. Ctrl+Alt+G: nyala atau mati dari dalam game");
+        assert_eq!(hint(&playing(), true, None, "Ctrl+Alt+G", true), "Total PC itu perkiraan");
+        assert_eq!(hint(&Reading { cpu_power: None, ..playing() }, true, None, "", false), "");
+        assert_eq!(hint(&no_heat, true, Some("gagal"), "", false), "gagal");
+    }
+
+    #[test]
+    fn everything_in_the_tab_fits_and_can_be_clicked() {
+        let dev = shot::device();
+        // At the top, narrow and usual; at a side, usual and on a low screen.
+        for (w, h) in [(496u32, 260u32), (536, 260), (300, 560), (300, 412)] {
+            let mut hits = Vec::new();
+            let area = RectF { x: 16.0, y: 46.0, w: w as f32 - 32.0, h: h as f32 - 62.0 };
+            let mut p = panel(false, Reading { access: Access::Ask, fps: None, ..playing() });
+            shot::drawn(&dev, (w, h), 1.0, (0, 0), INK, |painter| p.draw(painter, area, &mut hits));
+            for h in &hits {
+                assert!(h.rect.x >= area.x && h.rect.x + h.rect.w <= area.x + area.w + 0.1 && h.rect.y + h.rect.h <= area.y + area.h, "{h:?}");
+            }
+            let has = |a| hits.iter().any(|h| h.action == Action::Game(a));
+            assert!(has(GameAction::Toggle) && has(GameAction::AllowFps) && MODES.iter().all(|m| has(GameAction::Mode(*m))));
+            let (_, modes, tiles, below) = places(area);
+            assert!(below.y + below.h <= area.y + area.h + 0.1, "{w}x{h}");
+            assert!(modes[0].h >= 34.0 && tiles[0].h >= TILE_H, "{w}x{h}: too low for their words");
+        }
+    }
+
+    #[test]
+    #[ignore = "a picture for the README"]
+    fn picture_game() {
+        *KEY.lock().unwrap() = "Ctrl+Alt+G".into();
+        shot::tab(PanelId::Game, |p, area, hits| panel(true, playing()).draw(p, area, hits));
+        let new = Reading { fps: None, cpu_temp: None, cpu_power: None, gpu_power: None, gpu_fan: None, access: Access::Ask, mode: Some(Mode::Balance), ..playing() };
+        shot::tab_as("game-new", PanelId::Game, |p, area, hits| panel(false, new).draw(p, area, hits));
+        let signin = Reading { access: Access::SignIn, fps: None, ..playing() };
+        shot::tab_as("game-signin", PanelId::Game, |p, area, hits| panel(true, signin).draw(p, area, hits));
+        let w = crate::layout::GAME_WIDTH;
+        for (name, time, r) in [
+            ("game-pill", "22:47", playing()),
+            ("game-pill-long", "10:47 PM", Reading { cpu: Some(100.0), gpu: Some(100.0), cpu_temp: Some(100.0), gpu_temp: Some(100.0), gpu_power: Some(999.0), fps: Some(1240.0), ..playing() }),
+            ("game-pill-few", "10:47 PM", Reading { cpu_temp: None, cpu_power: None, fps: None, ..playing() }),
+        ] {
+            shot::take(name, w as u32, 34, |p| {
+                let theme = p.theme.clone();
+                draw_closed(p, RectF { x: 0.0, y: 0.0, w, h: 34.0 }, &theme, time, &r);
+            });
+            shot::take(&name.replace("pill", "side"), 50, 206, |p| {
+                let theme = p.theme.clone();
+                draw_standing(p, RectF { x: 0.0, y: 0.0, w: 50.0, h: 206.0 }, &theme, time, &r);
+            });
+        }
+    }
+}

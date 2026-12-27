@@ -150,6 +150,17 @@ in **Settings, General**.
 
 **Todo**: tasks to tick off. Write "pay rent friday" and it gets that day; overdue ones turn red, and done ones fold away under "3 done".
 
+**Game mode** (this fork's own): three modes, Low, Balance and Performance, and
+a switch that puts the time, FPS, and the load and temperature of the processor
+and graphics card on the closed island, over a game too. Low runs the processor
+without turbo, so it stays cooler; Performance keeps it fast. Switching game mode
+off brings back the power plan you had. The processor's temperature is read from
+MSI Afterburner while it runs, as Windows doesn't tell it, and so are the watts of
+both and the card's fan speed. The watts of the whole PC (±) are an estimate from
+those two: nothing in a PC measures them. FPS need an
+administrator's Yes once and signing in to Windows again; nothing is put into the
+game. A game in exclusive fullscreen covers the island: choose borderless.
+
 **Popups**: volume, brightness, microphone, Caps Lock, Bluetooth devices,
 reminders and new notifications show in the island for a moment. A Wi-Fi
 network joined or left, and a Bluetooth device going away, can too: both are
@@ -183,6 +194,7 @@ one, or follow the mouse.
 | Alt+Space | Search. Enter opens, Ctrl+Enter shows the file's folder, Ctrl+Backspace deletes a word, Esc closes |
 | Ctrl+Print Screen | Screenshot: drag over an area or click a window; Enter takes the whole screen, Esc nothing |
 | Ctrl+Shift+Space, or Alt+` | Opens and closes the island. Off at first: **Settings, Behaviour**, "Open island key" |
+| Ctrl+Alt+G | Game mode on and off, from inside a game too. Another key: `key` under `[game]` in `config.toml` |
 | Space on a file in Explorer | Preview |
 | Win+1 to Win+9 | The dock's apps, while the dock is on |
 

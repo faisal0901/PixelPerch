@@ -67,6 +67,8 @@ pub enum SizeClass {
     Collapsed,
     /// Closed while music plays, wider for the song's title and artist.
     Music,
+    /// Closed in game mode: the time, FPS, load and temperatures.
+    Game,
     /// A brief small popup: an icon with a level or one word.
     Level,
     /// A brief popup with two lines of text (a notification).
@@ -77,7 +79,7 @@ pub enum SizeClass {
 }
 
 impl SizeClass {
-    pub const ALL: [SizeClass; 8] = [SizeClass::Slim, SizeClass::Idle, SizeClass::Collapsed, SizeClass::Music, SizeClass::Level, SizeClass::Popup, SizeClass::Ask, SizeClass::Expanded];
+    pub const ALL: [SizeClass; 9] = [SizeClass::Slim, SizeClass::Idle, SizeClass::Collapsed, SizeClass::Music, SizeClass::Game, SizeClass::Level, SizeClass::Popup, SizeClass::Ask, SizeClass::Expanded];
 
     pub fn is_popup(self) -> bool {
         matches!(self, SizeClass::Level | SizeClass::Popup | SizeClass::Ask)
@@ -90,6 +92,8 @@ const POPUP_SIZE: (f32, f32) = (380.0, 60.0);
 /// The idle island's body, without shoulders.
 const IDLE_WIDTH: f32 = 148.0;
 const IDLE_HEIGHT: f32 = 30.0;
+/// The closed island's body in game mode, without shoulders.
+pub const GAME_WIDTH: f32 = 420.0;
 /// What the song's title and artist add to the closed island.
 pub const MUSIC_TITLE_W: f32 = 150.0;
 /// Open and narrower than this, the tabs' contents would overlap.
@@ -110,6 +114,7 @@ const STAND_W: f32 = 36.0;
 const STAND_IDLE_H: f32 = 62.0;
 const STAND_LIVE_H: f32 = 88.0;
 const STAND_LEVEL: (f32, f32) = (44.0, 170.0);
+const STAND_GAME: (f32, f32) = (50.0, 206.0);
 const STAND_POPUP: (f32, f32) = (264.0, 78.0);
 /// The open island there, and what stays free of a low screen.
 pub const SIDE_W_MIN: f32 = 300.0;
@@ -122,6 +127,7 @@ fn standing_size(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
         SizeClass::Slim => return (cfg.slim_h.clamp(SLIM_H_MIN, SLIM_H_MAX), cfg.slim_w),
         SizeClass::Idle => (STAND_W * cfg.clock_scale(), STAND_IDLE_H * cfg.clock_scale()),
         SizeClass::Collapsed | SizeClass::Music => (STAND_W, STAND_LIVE_H),
+        SizeClass::Game => STAND_GAME,
         SizeClass::Level => STAND_LEVEL,
         SizeClass::Popup => STAND_POPUP,
         SizeClass::Ask => crate::agent::ask::SIDE_SIZE,
@@ -164,6 +170,7 @@ pub fn island_size_dip(cfg: &IslandCfg, size: SizeClass) -> (f32, f32) {
         }
         SizeClass::Collapsed => (cfg.collapsed_w, cfg.collapsed_h),
         SizeClass::Music => ((cfg.collapsed_w + MUSIC_TITLE_W).min(cfg.expanded_w.max(OPEN_WIDTH_MIN)), cfg.collapsed_h),
+        SizeClass::Game => ((GAME_WIDTH + 2.0 * shoulder_dip(cfg, size)).min(cfg.expanded_w.max(OPEN_WIDTH_MIN)), cfg.collapsed_h),
         SizeClass::Level | SizeClass::Popup | SizeClass::Ask => {
             let (w, h) = match size {
                 SizeClass::Level => LEVEL_SIZE,
@@ -296,7 +303,7 @@ pub fn corner_radius(cfg: &IslandCfg, size: SizeClass, scale: f32) -> f32 {
     // One that stands is round at one side only: there it may be as round as it is wide.
     let most = if cfg.side == IslandSide::Top { h / 2.0 } else { w.min(h / 2.0) };
     let r = match size {
-        SizeClass::Slim | SizeClass::Idle | SizeClass::Collapsed | SizeClass::Music => cfg.radius_collapsed,
+        SizeClass::Slim | SizeClass::Idle | SizeClass::Collapsed | SizeClass::Music | SizeClass::Game => cfg.radius_collapsed,
         SizeClass::Level | SizeClass::Popup | SizeClass::Ask | SizeClass::Expanded => cfg.radius_expanded,
     };
     r.min(most) * scale

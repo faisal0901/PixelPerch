@@ -112,6 +112,8 @@ pub enum AppEvent {
     Shelf(crate::shelf::News),
     /// From Claude Code at work, for the Agent tab.
     Agent(crate::agent::run::News),
+    /// For the Game tab.
+    Game(crate::game::meter::News),
     /// Take a screenshot once the island is out of the way: of the whole
     /// screen, or of what is picked.
     Screenshot { whole: bool },

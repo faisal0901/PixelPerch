@@ -139,7 +139,7 @@ pub fn trust(on: bool) -> Result<()> {
 }
 
 /// Runs this exe with `arg` as an administrator, and waits for it.
-fn as_admin(arg: &str) -> Outcome {
+pub fn as_admin(arg: &str) -> Outcome {
     let Ok(exe) = std::env::current_exe() else { return Outcome::Failed("no path".into()) };
     let (file, args) = (HSTRING::from(exe.as_path()), HSTRING::from(arg));
     let mut info = SHELLEXECUTEINFOW {

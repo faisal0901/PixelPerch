@@ -39,6 +39,12 @@ pub fn presence(fullscreen: bool, maximized: bool, cfg: &IslandCfg) -> Presence 
     Presence::Normal
 }
 
+/// The same in game mode: the numbers stay over a game, whatever the
+/// settings say, and over a maximised window they don't make way.
+pub fn presence_in_game(fullscreen: bool) -> Presence {
+    if fullscreen { Presence::FullscreenClock } else { Presence::Normal }
+}
+
 /// The size the island takes while closed; `live` is whether something
 /// (music) is going on, and `music_line` keeps the thin line through it.
 pub fn rest_size(presence: Presence, live: bool, idle: Idle, music_line: bool, music_title: bool) -> SizeClass {
@@ -192,6 +198,12 @@ mod tests {
         assert!(Presence::Hidden.blocks_island());
         assert!(!Presence::Slim.blocks_island());
         assert!(!Presence::Normal.blocks_island());
+    }
+
+    #[test]
+    fn game_mode_shows_over_a_game_but_never_opens_there() {
+        assert!(presence_in_game(true).blocks_island() && presence_in_game(true) != Presence::Hidden);
+        assert_eq!(presence_in_game(false), Presence::Normal);
     }
 
     #[test]

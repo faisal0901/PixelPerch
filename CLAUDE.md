@@ -106,6 +106,25 @@ one column. Draw a changed tab that way too: `NP_SIDE=left` or `right` with any
 without moving the pointer. For all this the closed pill takes clicks also where
 pointing opens it; the thin line doesn't.
 
+**Game mode** (`src/game/`, this fork's own, Indonesian only like the Agent tab).
+`power.rs`: Balance is Windows' own plan, Low and Performance are two plans of ours
+copied from it (no administrator needed), told apart by fixed ids. The plan in use
+before goes into `data\game.json` *first*, so switching off, ending the app and the
+next start after a crash can all bring it back; uninstalling deletes ours.
+`meter.rs` reads once a second, on its own thread, only while game mode is on or
+the tab is open: load as the Task Manager tab does, temperatures from MSI
+Afterburner's shared memory (`afterburner.rs`; without a driver nobody gets the
+processor's, and Windows' thermal zone says something else), watts and the card's
+fan from there too, the whole PC's watts estimated (`total_power`, always shown
+with ±), FPS from ETW
+(`fps.rs`: DXGI, D3D9, and the kernel for Vulkan and OpenGL; nothing goes into the
+game). ETW needs the group "Performance Log Users": the tab's button starts
+`--allow-fps <sid>` as administrator, and it counts from the next sign-in on. The
+closed island is then `SizeClass::Game`, also over a fullscreen app
+(`presence_in_game`) and standing at a side (`draw_standing`). A key switches it
+(`[game] key`), as the island can't be opened over a game. `live_game_mode` shows
+it on the screen, `live_modes` measures the modes, `live_fps` says what is heard.
+
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,
 `on_open`, `on_close`, `on_action`, `on_event`, and more with defaults
 (`on_press` and `on_press_move` for selecting text, `on_hover` for what the
@@ -310,6 +329,7 @@ There is **one exe with several jobs** (`src/setup/mod.rs`):
 | `--update <dir>` | takes the place of the app in `<dir>` and starts it |
 | `--uninstall` | copies itself to the temp folder and continues there as `--uninstall-from <dir>` |
 | `--trust`, `--untrust` | as administrator: the certificate, nothing else |
+| `--allow-fps <sid>` | as administrator: that user may count FPS, nothing else |
 | `--settings`, `--watchdog <pid>` | opens Settings; see "The dock" |
 | anything else | the app |
 
@@ -456,8 +476,8 @@ it.
   Also: a password for Notes (#125), a widget ecosystem (#126), dots for apps
   with several windows (#129), a Task View button (#132), moving the island or
   CPU and memory on it (#133), app folders (#134), Windows' own right-click menu
-  (#138) and lyrics from NetEase (#141). (This fork does move the island: its owner
-  asked for it.) Asked again and still no: Aero Peek
+  (#138) and lyrics from NetEase (#141). (This fork does move the island, and
+  shows CPU and GPU on it in game mode: its owner asked for both.) Asked again and still no: Aero Peek
   (#165, #216, #238), moving the island (#169, #245).
 - **Also declined since 1.3.0:** dragging tray icons, or writing Windows' own
   tray settings (#168, #251); watching tray icons for blinking (#252); folders or
@@ -678,6 +698,9 @@ The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
 
 ## Not proven yet
 
+- Game mode's FPS were heard from one DirectX game (Roblox, a steady 60); D3D9,
+  Vulkan and OpenGL games were only tested as logic.
+- The whole PC's watts (`total_power`) were never held against a meter.
 - An update of the Store's copy through the Store.
 - Two screens with different scales have only been tested as logic, and so have
   the choices for several screens (#184, #185, #213).

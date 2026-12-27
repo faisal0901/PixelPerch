@@ -184,6 +184,7 @@ From the top
 Full over maximised windows
 Full width
 GPU
+Game
 Game Mode
 Games and videos get the whole screen
 Gap from edge

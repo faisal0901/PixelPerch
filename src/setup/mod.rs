@@ -24,6 +24,8 @@ pub const UNINSTALL_FROM: &str = "--uninstall-from";
 /// As an administrator: the certificate for notifications.
 pub const TRUST: &str = "--trust";
 pub const UNTRUST: &str = "--untrust";
+/// As an administrator: lets the user whose id follows count FPS.
+pub const ALLOW_FPS: &str = "--allow-fps";
 
 #[derive(Debug, PartialEq)]
 pub enum Job {
@@ -33,6 +35,7 @@ pub enum Job {
     Uninstall,
     UninstallFrom(PathBuf),
     Trust(bool),
+    AllowFps(String),
 }
 
 /// What this start is for; None: it is the app. `args` without the program.
@@ -48,6 +51,7 @@ pub fn job(exe: &Path, args: &[String]) -> Option<Job> {
         Some(UNINSTALL_FROM) => folder().map(Job::UninstallFrom),
         Some(TRUST) => Some(Job::Trust(true)),
         Some(UNTRUST) => Some(Job::Trust(false)),
+        Some(ALLOW_FPS) => args.get(1).filter(|s| s.starts_with("S-1-")).map(|s| Job::AllowFps(s.clone())),
         Some(_) => None,
         // Browsers add a number to a second download's name.
         None => exe.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup")).then_some(Job::Install),
@@ -73,6 +77,7 @@ pub fn run(job: Job) -> i32 {
         Job::Update(dir) => install::update(&dir),
         Job::Uninstall => install::leave_and_uninstall(),
         Job::Trust(on) => identity::trust(on).map_err(|e| e.to_string()),
+        Job::AllowFps(sid) => crate::game::fps::allow(&sid),
     };
     match done {
         Ok(()) => 0,
@@ -107,5 +112,7 @@ mod tests {
         assert_eq!(asked(r"C:\T\PixelPerch-Setup.exe", &[UPDATE]), None);
         assert_eq!(asked(r"C:\T\PixelPerch-Setup.exe", &[UNINSTALL_FROM, "P"]), None);
         assert_eq!(asked(r"C:\T\PixelPerch-Setup.exe", &[TRUST]), Some(Job::Trust(true)));
+        assert_eq!(asked(r"C:\P\pixelperch.exe", &[ALLOW_FPS, "S-1-5-21-1"]), Some(Job::AllowFps("S-1-5-21-1".into())));
+        assert_eq!(asked(r"C:\P\pixelperch.exe", &[ALLOW_FPS, "somebody"]), None);
     }
 }

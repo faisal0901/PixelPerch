@@ -292,6 +292,7 @@ pub fn uninstall(dir: &Path, data: bool) -> Result<(), String> {
         return Err(trf("PixelPerch is still in use: {}", &[&e]));
     }
     identity::unregister();
+    crate::game::power::remove();
     if let Err(e) = crate::autostart::remove() {
         log::debug(&format!("setup: {e}"));
     }

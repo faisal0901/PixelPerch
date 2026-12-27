@@ -13,6 +13,7 @@ use crate::ui::painter::Painter;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum PanelId {
     Music,
+    Game,
     Ai,
     Calendar,
     Todo,
@@ -33,6 +34,7 @@ impl PanelId {
     pub fn config_name(self) -> &'static str {
         match self {
             PanelId::Music => "music",
+            PanelId::Game => "game",
             PanelId::Ai => "ai",
             PanelId::Calendar => "calendar",
             PanelId::Todo => "todo",
@@ -53,6 +55,7 @@ impl PanelId {
     pub fn from_config_name(s: &str) -> Option<PanelId> {
         match s.to_ascii_lowercase().as_str() {
             "music" => Some(PanelId::Music),
+            "game" => Some(PanelId::Game),
             "ai" => Some(PanelId::Ai),
             "calendar" => Some(PanelId::Calendar),
             "todo" => Some(PanelId::Todo),
@@ -75,6 +78,7 @@ impl PanelId {
     pub fn title(self) -> &'static str {
         match self {
             PanelId::Music => k!("Music"),
+            PanelId::Game => k!("Game"),
             PanelId::Ai => k!("AI"),
             PanelId::Calendar => k!("Calendar"),
             PanelId::Todo => k!("Todo"),
@@ -96,6 +100,7 @@ impl PanelId {
     pub fn glyph(self) -> char {
         match self {
             PanelId::Music => '\u{E8D6}',
+            PanelId::Game => '\u{E7FC}',
             PanelId::Ai => '\u{E99A}',
             PanelId::Calendar => '\u{E787}',
             PanelId::Todo => '\u{E73A}',
@@ -227,6 +232,10 @@ pub trait Panel {
     }
     /// A countdown to show on the closed island while nothing plays.
     fn countdown(&self) -> Option<String> {
+        None
+    }
+    /// The numbers for the closed island while game mode is on.
+    fn game(&self) -> Option<crate::game::meter::Reading> {
         None
     }
     /// Something live to show on the closed island (music playing).
