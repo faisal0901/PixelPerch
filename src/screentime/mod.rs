@@ -1,7 +1,10 @@
 //! Screen time: how long each app was in front, and how long it ran behind
-//! the others meanwhile, for the last days. Only counted while its tab is on, and only kept in `data\screentime.json`.
+//! the others meanwhile, for the last days. Only counted while its tab is on, and only kept in `data\screentime.json`
+//! and the reports made of it (`report.rs`). The PC's electricity is counted along (`energy.rs`).
 
+pub mod energy;
 pub mod panel;
+pub mod report;
 pub mod watch;
 
 use std::collections::BTreeMap;
@@ -42,9 +45,22 @@ pub struct Log {
     /// Where each app's program is, for its icon. Not what an app is known
     /// by: many are in another folder after every update.
     exes: BTreeMap<String, String>,
+    /// Per day: how long the PC was awake, and its electricity.
+    energy: BTreeMap<i64, energy::Energy>,
 }
 
 impl Log {
+    /// The PC was awake for `ms` more, `front` the app in front if any.
+    pub fn awake(&mut self, day: i64, minute: u16, ms: u64, watts: Option<f32>, front: Option<&str>) {
+        self.energy.entry(day).or_default().add(minute, ms, watts, front);
+        self.forget(day);
+    }
+
+    /// Of some days together; None when nothing was measured.
+    pub fn kwh(&self, days: RangeInclusive<i64>) -> Option<f64> {
+        self.energy.range(days).filter_map(|(_, e)| e.kwh()).reduce(|a, b| a + b)
+    }
+
     pub fn add(&mut self, day: i64, app: &App, ms: u64) {
         *self.days.entry(day).or_default().entry(app.name.clone()).or_default() += ms;
         if self.exes.get(&app.name) != Some(&app.exe) {
@@ -66,16 +82,19 @@ impl Log {
     /// Days furthest from today go first, once there are too many. Not simply
     /// the old ones: a PC that starts with a wrong date would lose them all.
     pub fn forget(&mut self, today: i64) {
-        if self.days.len().max(self.behind.len()) <= KEPT {
+        if self.days.len().max(self.behind.len()).max(self.energy.len()) <= KEPT {
             return;
         }
-        for days in [&mut self.days, &mut self.behind] {
+        fn cut<T>(days: &mut BTreeMap<i64, T>, today: i64) {
             while days.len() > KEPT
                 && let Some(far) = days.keys().copied().max_by_key(|d| (d - today).abs())
             {
                 days.remove(&far);
             }
         }
+        cut(&mut self.days, today);
+        cut(&mut self.behind, today);
+        cut(&mut self.energy, today);
         let days = &self.days;
         self.exes.retain(|name, _| days.values().any(|apps| apps.contains_key(name)));
     }

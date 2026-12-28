@@ -17,13 +17,15 @@ fn pattern() -> String {
     endings().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")
 }
 
-fn pick() -> Result<Vec<String>> {
+/// `title`, and which files: a name for them and their endings.
+fn pick(title: PCWSTR, only: Option<(PCWSTR, HSTRING)>) -> Result<Vec<String>> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(w!("Files to convert"))?;
-        let pattern = HSTRING::from(pattern());
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Files that can be converted"), pszSpec: PCWSTR(pattern.as_ptr()) }])?;
+        dialog.SetTitle(title)?;
+        if let Some((name, pattern)) = &only {
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: *name, pszSpec: PCWSTR(pattern.as_ptr()) }])?;
+        }
         // Fails too when it is closed without a choice.
         dialog.Show(None)?;
         let items = dialog.GetResults()?;
@@ -39,6 +41,15 @@ fn pick() -> Result<Vec<String>> {
 
 /// Shows Windows' dialog (on a thread of its own: the island goes on).
 pub fn choose(tx: EventSender) {
+    show(|| pick(w!("Files to convert"), Some((w!("Files that can be converted"), HSTRING::from(pattern())))), move |files| tx.send(AppEvent::Tool(News::Files(files))));
+}
+
+/// The same for files of any kind.
+pub fn any(title: &'static str, done: impl FnOnce(Vec<String>) + Send + 'static) {
+    show(move || pick(PCWSTR(HSTRING::from(title).as_ptr()), None), done);
+}
+
+fn show(pick: impl FnOnce() -> Result<Vec<String>> + Send + 'static, done: impl FnOnce(Vec<String>) + Send + 'static) {
     static UP: AtomicBool = AtomicBool::new(false);
     if UP.swap(true, Ordering::Relaxed) {
         return;
@@ -48,7 +59,7 @@ pub fn choose(tx: EventSender) {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         if let Ok(files) = pick() {
-            tx.send(AppEvent::Tool(News::Files(files)));
+            done(files);
         }
         UP.store(false, Ordering::Relaxed);
     });

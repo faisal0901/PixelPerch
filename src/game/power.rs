@@ -38,7 +38,7 @@ const LOW_VALUES: [(GUID, u32); 3] = [(SAVING, 80), (BOOST, 0), (MOST, 99)];
 const PERFORMANCE_VALUES: [(GUID, u32); 4] = [(SAVING, 0), (BOOST, 2), (MOST, 100), (CORES_AWAKE, 100)];
 
 impl Mode {
-    fn plan(self) -> GUID {
+    pub fn plan(self) -> GUID {
         match self {
             Mode::Low => LOW,
             Mode::Balance => BALANCED,
@@ -95,7 +95,8 @@ fn exists(plan: GUID) -> bool {
 
 /// Makes the plan if it isn't there, and writes its values either way: the
 /// user may have deleted or changed it.
-fn prepare(plan: GUID, name: &str, values: &[(GUID, u32)]) -> Result<(), String> {
+/// `on_battery`: also while a laptop isn't plugged in.
+fn prepare(plan: GUID, name: &str, values: &[(GUID, u32)], on_battery: bool) -> Result<(), String> {
     unsafe {
         if !exists(plan) {
             let mut to = plan;
@@ -109,19 +110,26 @@ fn prepare(plan: GUID, name: &str, values: &[(GUID, u32)]) -> Result<(), String>
             if let Err(e) = done(PowerWriteACValueIndex(None, &plan, Some(&PROCESSOR), Some(what), *v)) {
                 crate::log::debug(&format!("power plan value: {e}"));
             }
-            let _ = PowerWriteDCValueIndex(None, &plan, Some(&PROCESSOR), Some(what), *v);
+            if on_battery {
+                let _ = PowerWriteDCValueIndex(None, &plan, Some(&PROCESSOR), Some(what), *v);
+            }
         }
     }
     Ok(())
 }
 
+/// Its plan is there to be used.
+pub fn make(mode: Mode) -> Result<(), String> {
+    match mode {
+        Mode::Low => prepare(LOW, "PixelPerch Low", &LOW_VALUES, true),
+        Mode::Performance => prepare(PERFORMANCE, "PixelPerch Performance", &PERFORMANCE_VALUES, false),
+        Mode::Balance => Ok(()),
+    }
+}
+
 /// Switches to `mode`.
 pub fn set(mode: Mode) -> Result<(), String> {
-    match mode {
-        Mode::Low => prepare(LOW, "PixelPerch Low", &LOW_VALUES)?,
-        Mode::Performance => prepare(PERFORMANCE, "PixelPerch Performance", &PERFORMANCE_VALUES)?,
-        Mode::Balance => {}
-    }
+    make(mode)?;
     restore(mode.plan())
 }
 

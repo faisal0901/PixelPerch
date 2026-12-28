@@ -23,6 +23,7 @@ pub enum PanelId {
     Search,
     Tools,
     Shelf,
+    Send,
     TaskMgr,
     ScreenTime,
     Clipboard,
@@ -44,6 +45,7 @@ impl PanelId {
             PanelId::Search => "search",
             PanelId::Tools => "tools",
             PanelId::Shelf => "shelf",
+            PanelId::Send => "send",
             PanelId::TaskMgr => "taskmgr",
             PanelId::ScreenTime => "screentime",
             PanelId::Clipboard => "clipboard",
@@ -65,6 +67,7 @@ impl PanelId {
             "search" => Some(PanelId::Search),
             "tools" => Some(PanelId::Tools),
             "shelf" => Some(PanelId::Shelf),
+            "send" => Some(PanelId::Send),
             "taskmgr" => Some(PanelId::TaskMgr),
             "screentime" => Some(PanelId::ScreenTime),
             "clipboard" => Some(PanelId::Clipboard),
@@ -88,6 +91,7 @@ impl PanelId {
             PanelId::Search => k!("Search"),
             PanelId::Tools => k!("Tools"),
             PanelId::Shelf => k!("File shelf"),
+            PanelId::Send => k!("Phone"),
             PanelId::TaskMgr => k!("Task Manager"),
             PanelId::ScreenTime => k!("Screen time"),
             PanelId::Clipboard => k!("Clipboard"),
@@ -110,6 +114,7 @@ impl PanelId {
             PanelId::Search => '\u{E721}',
             PanelId::Tools => '\u{E90F}',
             PanelId::Shelf => '\u{E7B8}',
+            PanelId::Send => '\u{E8EA}',
             PanelId::TaskMgr => '\u{E9D9}',
             PanelId::ScreenTime => '\u{E823}',
             PanelId::Clipboard => '\u{E77F}',
@@ -222,12 +227,18 @@ pub trait Panel {
     }
     /// The island was shown or hidden (fullscreen app, paused).
     fn on_visibility(&mut self, _visible: bool) {}
+    /// Windows is shutting down or signing out, and ends the app right after.
+    fn on_shutdown(&mut self) {}
     /// Popups the panel wants shown (new notifications).
     fn take_popups(&mut self) -> Vec<crate::popups::PopupKind> {
         Vec::new()
     }
     /// What an agent waits to be allowed.
     fn question(&self) -> Option<crate::agent::ask::Question> {
+        None
+    }
+    /// What a phone waits to be allowed to send.
+    fn phone(&self) -> Option<crate::send::panel::Ask> {
         None
     }
     /// A countdown to show on the closed island while nothing plays.

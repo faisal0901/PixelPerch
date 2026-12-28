@@ -6,16 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Power::{CallNtPowerInformation, ES_DISPLAY_REQUIRED, SystemExecutionState};
-use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::{App, Log};
+use super::{App, Log, report};
 use crate::calendar::dates::Day;
+use crate::game::{afterburner, watts};
 use crate::taskbar::winwatch::{class_of, process_of};
-use crate::taskmgr::calc::display_fallback;
-use crate::taskmgr::sys::{ProcReader, exe_path, file_description};
+use crate::taskmgr::calc::{display_fallback, luid_busy};
+use crate::taskmgr::sys::{Pdh, ProcReader, exe_path, file_description, nvidia_luid};
 use crate::{kept, log, net};
 
 const EVERY: Duration = Duration::from_secs(5);
@@ -27,6 +29,9 @@ const MOST_MS: u64 = 10_000;
 /// plays.
 const AWAY_MS: u32 = 2 * 60_000;
 const SAVE_MS: u64 = 60_000;
+/// The day's report is written this often, in case the power goes, and once
+/// more when Windows shuts down.
+const REPORT_MS: u64 = 10 * 60_000;
 
 /// Windows' own surfaces, and the lock screen: no app is used.
 const NOT_APPS: [&str; 8] = [
@@ -54,6 +59,8 @@ struct State {
 pub struct Counter {
     state: Arc<Mutex<State>>,
     file: PathBuf,
+    /// Where the reports go.
+    reports: PathBuf,
 }
 
 fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -71,14 +78,35 @@ fn save(s: &mut State, file: &Path) {
     }
 }
 
+fn tell(s: &State, reports: &Path, day: i64) {
+    if report::cfg().report
+        && let Err(e) = report::write(reports, &s.log, day)
+    {
+        log::debug(&format!("writing the day's report failed: {e}"));
+    }
+}
+
 impl Counter {
-    pub fn start(file: PathBuf) -> Counter {
+    pub fn start(file: PathBuf, reports: PathBuf) -> Counter {
         let mut log: Log = kept::load(&file);
         log.forget(Day::today().number());
         let state = Arc::new(Mutex::new(State { log, saved_at: unsafe { GetTickCount64() }, ..State::default() }));
-        let (shared, to) = (state.clone(), file.clone());
-        net::spawn("screen-time", move || run(&shared, &to));
-        Counter { state, file }
+        let (shared, to, tells) = (state.clone(), file.clone(), reports.clone());
+        net::spawn("screen-time", move || run(&shared, &to, &tells));
+        Counter { state, file, reports }
+    }
+
+    /// The PC is about to go off: nothing after this may come through.
+    pub fn finish(&self) {
+        let mut s = locked(&self.state);
+        save(&mut s, &self.file);
+        tell(&s, &self.reports, Day::today().number());
+    }
+
+    /// The report of a day as of now, to be opened.
+    pub fn report(&self, day: i64) -> Option<PathBuf> {
+        let s = locked(&self.state);
+        report::write(&self.reports, &s.log, day).inspect_err(|e| log::debug(&format!("the report failed: {e}"))).ok()?
     }
 
     pub fn log(&self) -> Log {
@@ -90,26 +118,69 @@ impl Counter {
         s.log = Log::default();
         s.dirty = true;
         save(&mut s, &self.file);
+        report::forget(&self.reports);
     }
 }
 
 impl Drop for Counter {
     fn drop(&mut self) {
-        let mut s = locked(&self.state);
-        s.off = true;
-        save(&mut s, &self.file);
+        self.finish();
+        locked(&self.state).off = true;
     }
 }
 
-fn run(state: &Mutex<State>, file: &Path) {
+/// The minute of the day.
+fn minute() -> u16 {
+    let t = unsafe { GetLocalTime() };
+    t.wHour * 60 + t.wMinute
+}
+
+/// What the PC takes: from Windows and the card's driver, what they can't tell
+/// from MSI Afterburner while it runs.
+struct Sensors {
+    processor: watts::Processor,
+    card: Option<LUID>,
+    /// Says whether a laptop's card is awake; no other PC needs it.
+    engines: Option<Pdh>,
+}
+
+impl Sensors {
+    fn open() -> Sensors {
+        let card = nvidia_luid();
+        Sensors { processor: watts::Processor::open(), card, engines: card.filter(|_| watts::laptop()).and_then(|_| Pdh::open()) }
+    }
+
+    /// Of the whole PC.
+    fn read(&self) -> Option<f32> {
+        let cpu = self.processor.read();
+        // On battery that tells it all.
+        if let Some(all) = watts::battery_draw() {
+            return watts::whole(None, None, true, Some(all));
+        }
+        let gpu = self.card.and_then(|c| {
+            let awake = self.engines.as_ref().is_some_and(|e| {
+                e.collect();
+                luid_busy(&e.gpu_instances(), c.LowPart)
+            });
+            watts::card(c, awake).power
+        });
+        let shared = if cpu.is_none() || gpu.is_none() { afterburner::read().unwrap_or_default() } else { Default::default() };
+        watts::whole(cpu.or(shared.cpu_power), gpu.or(shared.gpu_power), watts::laptop(), None)
+    }
+}
+
+fn run(state: &Mutex<State>, file: &Path, reports: &Path) {
     let mut finder = Finder::default();
+    let sensors = Sensors::open();
     let mut last = unsafe { GetTickCount64() };
     let (mut running, mut looks) = (BTreeSet::new(), 0);
+    let (mut told, mut day) = (last, Day::today().number());
     loop {
         std::thread::sleep(EVERY);
         let now = unsafe { GetTickCount64() };
         let ms = now - std::mem::replace(&mut last, now);
-        let here = ms <= MOST_MS && present(idle_ms(), playing());
+        let awake = ms <= MOST_MS;
+        let here = awake && present(idle_ms(), playing());
         let app = if here { finder.in_front() } else { None };
         if here {
             if looks % LOOKS == 0 {
@@ -118,11 +189,21 @@ fn run(state: &Mutex<State>, file: &Path) {
             }
             looks = looks.wrapping_add(1);
         }
+        // Asked after a sleep too: the next look counts from here.
+        let watts = sensors.read().filter(|_| awake);
         let mut s = locked(state);
         if s.off {
             return;
         }
         let today = Day::today().number();
+        if today != day {
+            // The PC was on past midnight, or slept through it.
+            tell(&s, reports, std::mem::replace(&mut day, today));
+        }
+        if awake {
+            s.log.awake(today, minute(), ms, watts, app.as_ref().map(|a| a.name.as_str()));
+            s.dirty = true;
+        }
         if here {
             let front = app.as_ref().map(|a| a.name.as_str());
             for name in running.iter().filter(|n| Some(n.as_str()) != front) {
@@ -136,6 +217,10 @@ fn run(state: &Mutex<State>, file: &Path) {
         }
         if now - s.saved_at >= SAVE_MS {
             save(&mut s, file);
+        }
+        if now - told >= REPORT_MS {
+            told = now;
+            tell(&s, reports, today);
         }
     }
 }
@@ -276,7 +361,8 @@ mod tests {
     #[test]
     fn what_was_counted_is_kept_when_it_is_switched_off() {
         let file = kept::test_file("screentime");
-        let c = Counter::start(file.clone());
+        let reports = file.with_extension("laporan");
+        let c = Counter::start(file.clone(), reports.clone());
         let today = Day::today().number();
         {
             let mut s = locked(&c.state);
@@ -286,10 +372,15 @@ mod tests {
         let state = c.state.clone();
         drop(c);
         assert!(locked(&state).off);
-        let c = Counter::start(file.clone());
+        let files = || std::fs::read_dir(&reports).map_or(0, |d| d.count());
+        assert_eq!(files(), 1, "the day's report");
+        let c = Counter::start(file.clone(), reports.clone());
         assert_eq!(c.log().total(today..=today), 90_000);
+        assert!(c.report(today).is_some_and(|f| f.exists()) && c.report(today - 1).is_none());
         c.clear();
         drop(c);
+        assert_eq!(files(), 0, "the bin takes them along");
+        std::fs::remove_dir(&reports).unwrap();
         assert_eq!(kept::load::<Log>(&file), Log::default());
         std::fs::remove_file(file).unwrap();
     }
@@ -299,6 +390,10 @@ mod tests {
     #[ignore]
     fn live_screen_time_calls_work() {
         let app = Finder::default().in_front();
-        println!("app found {}, idle {} s, playing {}", app.is_some_and(|a| !a.name.is_empty()), idle_ms() / 1000, playing());
+        println!("app found {}, idle {} s, playing {}, {:?}", app.is_some_and(|a| !a.name.is_empty()), idle_ms() / 1000, playing(), {
+            let s = Sensors::open();
+            std::thread::sleep(Duration::from_secs(1));
+            s.read()
+        });
     }
 }

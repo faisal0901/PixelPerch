@@ -140,7 +140,7 @@ in **Settings, General**.
 
 | | |
 |---|---|
-| **Music**: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics, on the closed island too. When several apps have something playing, dots switch between them.<br>![Music](docs/pictures/music.png) | **Search** (Alt+Space): apps, settings and files. Windows' own tools such as Device Manager are found too, and an open app comes to the front. Paste a path, and Enter opens that file or folder. With nothing typed, the last 10 things you opened.<br>![Search](docs/pictures/search.png) |
+| **Music**: whatever plays on your PC, with a seek bar, volume and, if you like, synced lyrics, on the closed island too. The bars on the closed island move with the real sound of your PC, which is only looked at in memory (`plain_bars = true` under `[music]` turns that off). When several apps have something playing, dots switch between them.<br>![Music](docs/pictures/music.png) | **Search** (Alt+Space): apps, settings and files. Windows' own tools such as Device Manager are found too, and an open app comes to the front. Paste a path, and Enter opens that file or folder. With nothing typed, the last 10 things you opened.<br>![Search](docs/pictures/search.png) |
 | **AI**: ChatGPT, Claude, Gemini and others, one click away in your browser. Drag the tiles into your own order.<br>![AI](docs/pictures/ai.png) | **Calendar**: the month, and reminders. Write "call mum 6pm", and the island tells you then.<br>![Calendar](docs/pictures/calendar.png) |
 | **Notes**: write something down. It is saved by itself.<br>![Notes](docs/pictures/notes.png) | **File shelf**: drop files on the island, go to another folder or app, and drag them out again.<br>![File shelf](docs/pictures/shelf.png) |
 | **Widgets**: weather, your drives and a timer.<br>![Widgets](docs/pictures/widgets.png) | **Wallpapers**: sections such as Calm, Nature and Space, cut to your screen. "Daily" brings a new one every day.<br>![Wallpapers](docs/pictures/wallpapers.png) |
@@ -154,12 +154,26 @@ in **Settings, General**.
 a switch that puts the time, FPS, and the load and temperature of the processor
 and graphics card on the closed island, over a game too. Low runs the processor
 without turbo, so it stays cooler; Performance keeps it fast. Switching game mode
-off brings back the power plan you had. The processor's temperature is read from
-MSI Afterburner while it runs, as Windows doesn't tell it, and so are the watts of
-both and the card's fan speed. The watts of the whole PC (±) are an estimate from
+off brings back the power plan you had. There are two modes,
+one for every day and one for games, such as Low for work and Performance to play: pick
+**Sehari-hari** or **Pas main** at the top of the tab, then a card. While a game is in
+front, other apps get a lower priority, so the game goes first; nothing is closed, apps
+that play sound are left alone, and all is as before once you leave the game
+(`calm = false` turns that off, `leave = ["blender.exe"]` spares an app). If something took
+much of the processor meanwhile, you are told after the game. **Otomatis** in its tab switches it on when a
+game opens and off when it closes: Roblox, and every game Windows knows. Others can be
+named in `config.toml`: `games = ["minecraft.exe"]` under `[game]`. Only the processor's temperature
+needs MSI Afterburner running, as Windows doesn't tell it. The watts of the processor
+come from Windows 11, and those of an NVIDIA card, its temperature and fan from its
+driver; with other cards they come from Afterburner too. On a laptop games start
+with Balance until you pick another mode, so that its maker's own modes (such as
+Armoury Crate's, which also steer the fans) are left alone. The watts of the whole PC (±) are an estimate from
 those two: nothing in a PC measures them. FPS need an
 administrator's Yes once and signing in to Windows again; nothing is put into the
 game. A game in exclusive fullscreen covers the island: choose borderless.
+When the processor (92°, in a laptop 97°) or the graphics card (87°, in a laptop 90°) stays hot for some seconds, the
+island glows orange and says what helps: for the processor Ctrl+Alt+L goes to Low, for
+the graphics card lower the game's graphics or limit its FPS.
 
 **Popups**: volume, brightness, microphone, Caps Lock, Bluetooth devices,
 reminders and new notifications show in the island for a moment. A Wi-Fi
@@ -195,6 +209,7 @@ one, or follow the mouse.
 | Ctrl+Print Screen | Screenshot: drag over an area or click a window; Enter takes the whole screen, Esc nothing |
 | Ctrl+Shift+Space, or Alt+` | Opens and closes the island. Off at first: **Settings, Behaviour**, "Open island key" |
 | Ctrl+Alt+G | Game mode on and off, from inside a game too. Another key: `key` under `[game]` in `config.toml` |
+| Ctrl+Alt+L | Goes to Low, only while game mode warns of a hot processor. Another key: `cool_key` under `[game]` |
 | Space on a file in Explorer | Preview |
 | Win+1 to Win+9 | The dock's apps, while the dock is on |
 
@@ -286,6 +301,8 @@ Windows' taskbar:
 
 **Another look** (this fork's own): with `look = "dock"` under `[taskbar]` in
 `config.toml` the dock has large icons that grow in a wave under the pointer.
+An app you start hops until it is there. With `genie = true` a click on an app in front
+draws its window into the icon, and the next click brings it out again (still being tried).
 Previews and menus come out of their icon, glide on to the next one, and an app
 that starts hops. It looks best floating (`shape = "island"`) and 64 high.
 
@@ -376,7 +393,9 @@ the Store has a folder of its own, which **Settings, Data & about** opens.
 | Reminders, until a week after their time | `reminders.json` |
 | The links of the calendars you follow, always encrypted (their events are not kept) | `calendars.json` |
 | Where the files on the shelf are, not the files themselves | `shelf.json` |
-| How long each app was in front and in the background, for at most 14 days | `screentime.json` |
+| How long each app was in front and in the background, and the PC's electricity, for at most 14 days | `screentime.json` |
+| The days' reports, for a year | `laporan` |
+| The code of the Phone tab and the phones let in, only with "Ingat HP ini", always encrypted | `hp.dat` |
 
 Copies from password managers are encrypted, so only your Windows account can
 read them. You can also leave them out, in Settings. The copy from the Store
@@ -388,6 +407,29 @@ not what you do in them. "Background" is how long an app ran behind another one,
 also in the tray, while you were at the PC; it counts for apps you have opened in
 the last days, and isn't part of the total. To stop it, switch the tab off in **Settings, Tabs**; the
 bin in the tab deletes what was counted.
+
+**The day's report** (this fork's own): the page icon in the Screen time tab opens a
+text file with how long the PC was on, your apps, and about how much electricity
+that took, in kWh and rupiah, with what it comes to in a week, a month and a year. It
+is written every 10 minutes and once more when the PC shuts down, one file a day for
+a year, in `data\laporan`. The watts are read as in game mode, without Afterburner on most PCs; only the
+processor and the graphics card are measured, the rest is an estimate, and the screen
+isn't in it. A laptop on battery is measured whole, and its screen counts. The price is PLN's for 1300 and 2200 VA; another goes into `config.toml`:
+`price = 1352` under `[screentime]`, and `report = false` stops the files. The bin
+deletes them too.
+
+**The Phone tab** (this fork's own): files, pictures and text between a phone and the
+PC, like AirDrop, for Android and iPhone and without an app on the phone. Scan the code
+in the tab with the phone's camera: a page opens in its browser. What you pick there
+comes into `Download\Dari HP`, after you have said **Terima** once; text goes to the
+clipboard. Files dragged onto the island (or picked with a click) wait on that page to be
+saved. Both have to be on the same Wi-Fi or network, and nothing goes over the internet.
+Windows asks once whether PixelPerch may be reached (its firewall): allow it. The code is
+another one each time, and the PC can be reached only while the tab is open, something is
+on its way, or a phone still has the page open. **Ingat HP ini** keeps the code, so that
+the page can be saved on the phone's home screen; the PC can then be reached from your
+network all the time. What is sent isn't encrypted on the way: use it at home, not on a
+public Wi-Fi.
 
 ## Questions
 

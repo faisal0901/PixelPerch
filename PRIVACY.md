@@ -13,9 +13,15 @@ PC.
 |---|---|---|
 | What you copy | the clipboard history | at most 200 items unless you choose another number, until you delete them |
 | Your notifications, if Windows gives it access | to show them in the island | not saved |
-| Which app is in front and which run behind it | screen time: names of apps and minutes | at most 14 days |
+| Which app is in front and which run behind it | screen time: names of apps and minutes | at most 14 days; in the days' reports (`laporan`, ordinary text files) a year, or until you delete them with the bin in the tab |
+| Which programs use much of the processor while you play | to tell you after the game | only in memory; the list of apps slowed meanwhile until the game is over |
+| How long the PC is on and the watts it takes | the electricity in the day's report | the same |
 | Wi-Fi networks nearby, when you open their list | to show and join them. Windows counts this as your location and asks you first | not saved |
 | What plays on your PC | the music tab | not saved |
+| The sound going to your speakers, while the closed island shows a song's bars | so the bars move with the music | only looked at in memory, never saved |
+| Files and text you send from a phone in the same network, in the Phone tab | to put them into `Download\Dari HP` and on the clipboard | the files until you delete them |
+| Files you give to a phone there | the phone fetches them from this PC, never over the internet | only where they are, until the tab's page is closed |
+| A picture of the window you minimise or bring back with the dock (only with its own look) | the animation into its icon | only on the graphics card, for about a second, never saved |
 | Notes and reminders you write | to show them and remind you | until you delete them; reminders until a week after their time |
 | The link of each calendar you follow | to show its events | until you remove it, always encrypted for your Windows account; the events are not saved |
 | Files you put on the shelf | to drag them out again | only where they are, not the files |

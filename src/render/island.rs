@@ -60,6 +60,8 @@ pub struct IslandVisual {
     bars: ContainerVisual,
     bar_sprites: Vec<SpriteVisual>,
     bars_on: bool,
+    /// A colour over the glass that comes and goes (`set_pulse`).
+    pulse: Option<SpriteVisual>,
     /// A small drawing that turns on the closed island, how large it is and
     /// which one.
     spinner: Option<(SpriteVisual, f32, u32)>,
@@ -290,6 +292,7 @@ impl IslandVisual {
             bars,
             bar_sprites: Vec::new(),
             bars_on: false,
+            pulse: None,
             hwnd: hwnd.0 as isize,
             dev_compositor: c.clone(),
             shoulders,
@@ -662,6 +665,56 @@ impl IslandVisual {
         Ok(())
     }
 
+    /// Puts the bars that show at these heights (0 to 1). Windows moves them
+    /// there until the next ones come, so they are smooth at any rate.
+    pub fn bar_levels(&self, levels: [f32; 4]) -> Result<()> {
+        const UNTIL_NEXT_MS: i64 = 45;
+        const LOWEST: f32 = 0.16;
+        if !self.bars_on {
+            return Ok(());
+        }
+        let c = &self.dev_compositor;
+        let even = c.CreateLinearEasingFunction()?;
+        for (b, l) in self.bar_sprites.iter().zip(levels) {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, LOWEST + (1.0 - LOWEST) * l.clamp(0.0, 1.0), &even)?;
+            a.SetDuration(TimeSpan { duration: UNTIL_NEXT_MS * 10_000 })?;
+            b.StartAnimation(&HSTRING::from("Scale.Y"), &a)?;
+        }
+        Ok(())
+    }
+
+    /// Lets the whole island glow in `col` and dim again, over and over, or
+    /// stops that. Without `animate` it only takes on some of the colour.
+    pub fn set_pulse(&mut self, col: Option<Rgba>, animate: bool) -> Result<()> {
+        const ROUND_MS: i64 = 1600;
+        const MOST: f32 = 0.42;
+        let opacity = HSTRING::from("Opacity");
+        let c = &self.dev_compositor;
+        let Some(col) = col else {
+            return self.pulse.as_ref().map_or(Ok(()), |p| p.StartAnimation(&opacity, &fade(c, self.pace, 0.0, HIGHLIGHT_FADE_MS)?));
+        };
+        if self.pulse.is_none() {
+            let p = c.CreateSpriteVisual()?;
+            p.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
+            p.SetOpacity(0.0)?;
+            self.island.Children()?.InsertAbove(&p, &self.tint)?;
+            self.pulse = Some(p);
+        }
+        let Some(p) = &self.pulse else { return Ok(()) };
+        p.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+        if !animate {
+            return p.StartAnimation(&opacity, &fade(c, self.pace, MOST / 2.0, HIGHLIGHT_FADE_MS)?);
+        }
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, 0.0)?;
+        a.InsertKeyFrame(0.5, MOST)?;
+        a.InsertKeyFrame(1.0, 0.0)?;
+        a.SetDuration(TimeSpan { duration: ROUND_MS * 10_000 })?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        p.StartAnimation(&opacity, &a)
+    }
+
     /// Shows animated equaliser bars at `(x, y)` (physical px, island-relative),
     /// `h` tall, in `color`; `None` hides and stops them.
     pub fn set_bars(&mut self, place: Option<(f32, f32, f32, f32, Rgba)>) -> Result<()> {
@@ -870,6 +923,45 @@ mod tests {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+
+    /// The glow comes and goes and then ends, and the bars are as tall as they
+    /// are told. On a locked screen there is nothing to see: only that Windows
+    /// takes it all is shown then.
+    #[test]
+    #[ignore = "shows a window and reads its pixels"]
+    fn live_the_glow_and_the_bars_do_as_they_are_told() {
+        const BLACK: Rgba = Rgba(0, 0, 0, 0xFF);
+        let (stage, mut v) = Stage::new();
+        v.set_theme(&solid(RED)).unwrap();
+        v.set_shape(Vector2 { x: 200.0, y: 40.0 }, Vector2 { x: 20.0, y: 4.0 }, 0.0, None, 0.0, false).unwrap();
+        wait(400);
+        let seen = red(stage.at).is_some();
+        v.set_theme(&solid(BLACK)).unwrap();
+        // How red the middle of the island is.
+        let glow = || crate::tools::capture::grab(stage.at).map_or(0, |s| s.px[((24 * W + 60) * 4 + 2) as usize]);
+        v.set_pulse(Some(RED), true).unwrap();
+        let mut told = Vec::new();
+        for _ in 0..80 {
+            wait(40);
+            told.push(glow());
+        }
+        v.set_pulse(None, true).unwrap();
+        wait(600);
+        let after = glow();
+        v.set_bars(Some((150.0, 8.0, 32.0, 1.0, RED))).unwrap();
+        let tall = |l: f32| {
+            v.bar_levels([l; 4]).unwrap();
+            wait(200);
+            red(stage.at).map_or(0, |b| b.3 - b.1)
+        };
+        let heights = [tall(0.0), tall(1.0), tall(0.5)];
+        v.set_bars(None).unwrap();
+        println!("seen {seen}, glow {:?} to {:?}, after {after}, bars {heights:?}", told.iter().min(), told.iter().max());
+        if seen {
+            assert!(told.iter().any(|g| *g > 80) && told.iter().any(|g| *g < 20) && after < 5, "{told:?}, then {after}");
+            assert!(heights[0] < 8 && heights[1] >= 31 && (15..24).contains(&heights[2]), "{heights:?}");
         }
     }
 

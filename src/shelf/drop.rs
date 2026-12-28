@@ -11,7 +11,7 @@ use windows::core::{Ref, Result, implement};
 use super::News;
 use crate::clipboard::dragout;
 use crate::events::{AppEvent, EventSender};
-use crate::log;
+use crate::{log, send};
 use crate::taskbar::drop::dropped_files;
 use crate::tools;
 use crate::tools::convert::kind_of;
@@ -31,6 +31,8 @@ struct Target {
     /// What is dragged can be used, and converted.
     good: AtomicBool,
     convert: AtomicBool,
+    /// It goes to a phone (`send/`).
+    phone: AtomicBool,
     x: AtomicI32,
     y: AtomicI32,
 }
@@ -53,7 +55,9 @@ impl Target_Impl {
         let x = self.x.swap(pt.x, Ordering::Relaxed);
         let y = self.y.swap(pt.y, Ordering::Relaxed);
         let moved = first || (x, y) != (pt.x, pt.y);
-        if moved && self.good.load(Ordering::Relaxed) && SHELF.load(Ordering::Relaxed) {
+        if moved && self.good.load(Ordering::Relaxed) && self.phone.load(Ordering::Relaxed) {
+            self.tx.send(AppEvent::Send(send::News::Over { x: pt.x, y: pt.y }));
+        } else if moved && self.good.load(Ordering::Relaxed) && SHELF.load(Ordering::Relaxed) {
             self.tx.send(AppEvent::Shelf(News::Over { x: pt.x, y: pt.y, convert: self.convert.load(Ordering::Relaxed) }));
         }
     }
@@ -65,9 +69,11 @@ impl IDropTarget_Impl for Target_Impl {
         let files = if dragout::running() { Vec::new() } else { data.as_ref().map(dropped_files).unwrap_or_default() };
         let convert = TOOLS.load(Ordering::Relaxed) && files.iter().any(|f| kind_of(f).is_some());
         let shelf = SHELF.load(Ordering::Relaxed);
+        let phone = !files.is_empty() && send::drop::is_for_phone(shelf || convert);
+        self.phone.store(phone, Ordering::Relaxed);
         self.convert.store(convert, Ordering::Relaxed);
-        self.good.store(convert || (shelf && !files.is_empty()), Ordering::Relaxed);
-        if convert && !shelf {
+        self.good.store(phone || convert || (shelf && !files.is_empty()), Ordering::Relaxed);
+        if convert && !shelf && !phone {
             self.tx.send(AppEvent::Tool(tools::News::DragIn));
         }
         self.over(pt, true);
@@ -82,7 +88,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        self.tx.send(AppEvent::Shelf(News::Left));
+        self.tx.send(if self.phone.load(Ordering::Relaxed) { AppEvent::Send(send::News::Left) } else { AppEvent::Shelf(News::Left) });
         Ok(())
     }
 
@@ -92,7 +98,9 @@ impl IDropTarget_Impl for Target_Impl {
             return Ok(());
         }
         let files = data.as_ref().map(dropped_files).unwrap_or_default();
-        self.tx.send(if SHELF.load(Ordering::Relaxed) {
+        self.tx.send(if self.phone.load(Ordering::Relaxed) {
+            AppEvent::Send(send::News::Dropped { files, x: pt.x, y: pt.y })
+        } else if SHELF.load(Ordering::Relaxed) {
             AppEvent::Shelf(News::Dropped { files, x: pt.x, y: pt.y, convert: self.convert.load(Ordering::Relaxed) })
         } else {
             AppEvent::Tool(tools::News::Files(files))
@@ -104,7 +112,7 @@ impl IDropTarget_Impl for Target_Impl {
 /// Lets the island take files.
 pub fn accept(hwnd: HWND, tx: EventSender) {
     let (good, convert) = (AtomicBool::new(false), AtomicBool::new(false));
-    let target: IDropTarget = Target { tx, good, convert, x: AtomicI32::new(0), y: AtomicI32::new(0) }.into();
+    let target: IDropTarget = Target { tx, good, convert, phone: AtomicBool::new(false), x: AtomicI32::new(0), y: AtomicI32::new(0) }.into();
     if let Err(e) = unsafe { RegisterDragDrop(hwnd, &target) } {
         log::debug(&format!("island: no drops: {e}"));
     }

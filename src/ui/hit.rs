@@ -26,6 +26,7 @@ pub enum Action {
     Search(crate::search::panel::SearchAction),
     Tool(crate::tools::panel::ToolAction),
     Shelf(crate::shelf::panel::ShelfAction),
+    Send(crate::send::panel::SendAction),
     Time(crate::screentime::panel::TimeAction),
     /// Opens an assistant from the AI tab.
     Ai(usize),

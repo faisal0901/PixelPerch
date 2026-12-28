@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, Se
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HWND_TOPMOST, KillTimer, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SPI_SETDESKWALLPAPER, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_LBUTTONDOWN,
+    SPI_SETDESKWALLPAPER, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_SETTINGCHANGE, WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     DefWindowProcW, WM_CHAR, WM_CLIPBOARDUPDATE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_MOUSEMOVE, WM_SYSCHAR, WM_SYSKEYUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_RBUTTONUP, WM_TIMER,
 };
@@ -239,6 +239,8 @@ pub struct App {
     waiting: Vec<PopupKind>,
     /// The question an agent waits with, by its number.
     asked: Option<u64>,
+    /// A phone's question that is waited for.
+    phone_asked: Option<u64>,
     audio: Option<AudioWatch>,
     bluetooth: Option<BluetoothWatch>,
     /// Wi-Fi networks joined and left, while their popup is on (#74).
@@ -265,6 +267,12 @@ pub struct App {
     taskbar_created: u32,
     /// Whether game mode was on when the island last looked.
     in_game: bool,
+    /// The program last in front, to ask only once whether it is a game.
+    front_pid: u32,
+    /// Hears the music for the bars, while they can be seen.
+    listener: Option<crate::music::listen::Listener>,
+    /// Whether the island glows for heat, and whether the key to Low is ours.
+    heat: (bool, bool),
     /// Single-instance mutex; released early on Restart.
     mutex: HANDLE,
 }
@@ -459,6 +467,7 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
         PanelId::Todo => Box::new(crate::todo::panel::TodoPanel::new()),
         PanelId::Notes => Box::new(crate::notes::panel::NotesPanel::new()),
         PanelId::Shelf => Box::new(crate::shelf::panel::ShelfPanel::new()),
+        PanelId::Send => Box::new(crate::send::panel::SendPanel::new()),
         PanelId::ScreenTime => Box::new(crate::screentime::panel::TimePanel::new()),
         PanelId::Widgets => Box::new(crate::widgets::panel::WidgetsPanel::new()),
         PanelId::Wallpapers => Box::new(crate::wallpaper::panel::WallPanel::new()),
@@ -477,6 +486,7 @@ fn tab_on_open(popup: Option<&PopupKind>, ids: &[PanelId], active: usize) -> usi
     match popup {
         Some(PopupKind::Notification { .. }) => ids.iter().position(|i| *i == PanelId::Notifications).unwrap_or(active),
         Some(PopupKind::Agent { .. } | PopupKind::Ask(_)) => ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(active),
+        Some(PopupKind::Phone(_)) => ids.iter().position(|i| *i == PanelId::Send).unwrap_or(active),
         _ => active,
     }
 }
@@ -595,6 +605,7 @@ impl App {
             ime_typed: String::new(),
             popups: PopupQueue::default(),
             asked: None,
+            phone_asked: None,
             waiting: Vec::new(),
             audio: None,
             bluetooth: None,
@@ -614,6 +625,9 @@ impl App {
             tray,
             taskbar_created,
             in_game: false,
+            front_pid: 0,
+            listener: None,
+            heat: (false, false),
             mutex,
         };
         app.resize_content()?;
@@ -709,6 +723,7 @@ impl App {
     fn update_hotkeys(&mut self) {
         let hwnd = self.hwnd();
         crate::game::panel::set_key(self.cfg.current.game.key);
+        crate::screentime::report::set(&self.cfg.current.screentime);
         let mut refused = Vec::new();
         for job in JOBS {
             let has = |id| self.panels.iter().any(|p| p.id() == id);
@@ -717,9 +732,14 @@ impl App {
                 Job::Screenshot if has(PanelId::Tools) => self.cfg.current.screenshots.key,
                 Job::ToggleIsland => self.cfg.current.island.key,
                 Job::Game if has(PanelId::Game) => self.cfg.current.game.key,
+                Job::Cool if self.heat.1 => self.cfg.current.game.cool_key,
                 _ => Default::default(),
             };
-            if !self.hotkeys.set(hwnd, job, key) {
+            let ours = self.hotkeys.set(hwnd, job, key);
+            if job == Job::Cool {
+                // Another program's: then only the tab offers it, and nobody is told.
+                crate::game::panel::set_cool_key(if ours { key } else { Default::default() });
+            } else if !ours {
                 refused.push(key);
             }
         }
@@ -838,6 +858,14 @@ impl App {
         self.with_active(|p, _| p.on_hover(x, y));
     }
 
+    /// Files dragged over the island for a phone.
+    fn on_send(&mut self, n: &crate::send::News) {
+        use crate::send::News;
+        if matches!(n, News::Over { .. } | News::Dropped { .. }) && self.show_tab(PanelId::Send) && matches!(n, News::Dropped { .. }) {
+            self.held_until = Some(Self::now_ms() + DOCK_HOLD_MS);
+        }
+    }
+
     /// Opens the island on a tab; false when it can't open now.
     fn show_tab(&mut self, id: PanelId) -> bool {
         if self.size == SizeClass::Expanded {
@@ -921,11 +949,40 @@ impl App {
         }
     }
 
+    /// What a phone waits for came, or was answered.
+    fn sync_phone(&mut self) {
+        let now = self.panels.iter().find_map(|p| p.phone());
+        let id = now.as_ref().map(|a| a.id);
+        if self.phone_asked == id {
+            return;
+        }
+        self.phone_asked = id;
+        self.waiting.retain(|k| !matches!(k, PopupKind::Phone(_)));
+        let showed = self.popups.drop_phone();
+        let there = self.size == SizeClass::Expanded && self.panels[self.active].id() == PanelId::Send;
+        match now {
+            Some(a) if !there => self.push_popup(PopupKind::Phone(a)),
+            _ if showed => {
+                self.dwell.block_until_leave();
+                self.show_current_popup();
+            }
+            _ => {}
+        }
+    }
+
     /// A click on the question's card: one of its buttons, or into the chat.
     fn answer_popup(&mut self, x: f32, y: f32) {
         use crate::agent::ask::Say;
         use crate::agent::panel::AgentAction;
         let action = hit_test(&self.hits, x, y).map(|h| h.action.clone());
+        if matches!(self.popups.current(Self::now_ms()), Some(PopupKind::Phone(_))) {
+            let Some(a @ Action::Send(_)) = &action else { return self.open_from_closed() };
+            for p in self.panels.iter_mut().filter(|p| p.id() == PanelId::Send) {
+                let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd: self.tx.hwnd(), dev: &self.dev };
+                p.on_action(a, &mut ctx);
+            }
+            return self.sync_phone();
+        }
         let opens = !matches!(action, Some(Action::Agent(AgentAction::Answer(_, Say::Once | Say::No))));
         if let (Some(a), Some(i)) = (&action, self.panels.iter().position(|p| p.id() == PanelId::Ai)) {
             let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd: self.tx.hwnd(), dev: &self.dev };
@@ -1007,9 +1064,34 @@ impl App {
         self.panels.iter().find_map(|p| p.game())
     }
 
+    /// Another program came to the front: a game switches game mode on.
+    fn look_for_game(&mut self) {
+        if self.watches_for_games() {
+            self.on_front(crate::game::found::pid_in_front());
+        }
+    }
+
+    fn on_front(&mut self, pid: u32) {
+        if pid == self.front_pid {
+            return;
+        }
+        self.front_pid = pid;
+        if let Some(g) = crate::game::found::game(pid, &self.cfg.current.game.games) {
+            self.tell_game(crate::game::panel::GameAction::Started(g));
+        }
+    }
+
+    fn watches_for_games(&self) -> bool {
+        self.cfg.current.game.auto && self.panels.iter().any(|p| p.id() == PanelId::Game)
+    }
+
     /// Game mode by its key.
     fn toggle_game(&mut self) {
-        let toggle = Action::Game(crate::game::panel::GameAction::Toggle);
+        self.tell_game(crate::game::panel::GameAction::Toggle);
+    }
+
+    fn tell_game(&mut self, what: crate::game::panel::GameAction) {
+        let toggle = Action::Game(what);
         let hwnd = self.tx.hwnd();
         for p in self.panels.iter_mut().filter(|p| p.id() == PanelId::Game) {
             let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd, dev: &self.dev };
@@ -1187,7 +1269,7 @@ impl App {
         } else if !allow_region {
             true
         } else if self.size.is_popup() {
-            self.popups.question().is_none() && app_of_popup(self.popups.current(Self::now_ms())).is_none()
+            !self.popups.asks() && app_of_popup(self.popups.current(Self::now_ms())).is_none()
         } else {
             closed_click_through(self.cfg.current.island.open_on, self.size == SizeClass::Slim, self.idle_hidden())
         };
@@ -1295,6 +1377,11 @@ impl App {
                     Some(PopupKind::Ask(q)) => {
                         p.keep_shapes();
                         crate::agent::ask::draw_popup(p, full, q, &mut hits);
+                        shapes = p.take_shapes();
+                    }
+                    Some(PopupKind::Phone(a)) => {
+                        p.keep_shapes();
+                        crate::send::panel::draw_popup(p, full, a, &mut hits);
                         shapes = p.take_shapes();
                     }
                     Some(k) => popup::draw(p, full, k),
@@ -1535,8 +1622,29 @@ impl App {
             }
             _ => None,
         };
+        let listens = place.is_some() && !self.cfg.current.music.plain_bars;
         if let Err(e) = self.visual.set_bars(place) {
             log::debug(&format!("bars failed: {e}"));
+        }
+        if listens != self.listener.is_some() {
+            self.listener = listens.then(|| crate::music::listen::Listener::start(self.tx.clone()));
+        }
+        self.sync_heat();
+    }
+
+    /// Game mode warns of heat, or no longer.
+    fn sync_heat(&mut self) {
+        let hot = self.game().and_then(|r| r.alarm.map(|a| crate::game::heat::can_cool(&a, r.mode)));
+        let now = (hot.is_some() && self.size == SizeClass::Game, hot == Some(true));
+        let was = std::mem::replace(&mut self.heat, now);
+        if was.0 != now.0 {
+            let glow = now.0.then_some(crate::config::Rgba(0xFF, 0x9F, 0x0A, 0xFF));
+            if let Err(e) = self.visual.set_pulse(glow, crate::ui::hover::animations_on()) {
+                log::debug(&format!("glow failed: {e}"));
+            }
+        }
+        if was.1 != now.1 {
+            self.update_hotkeys();
         }
     }
 
@@ -1592,12 +1700,16 @@ impl App {
             self.push_popup(k);
         }
         self.sync_question();
+        self.sync_phone();
     }
 
     fn open_from_closed(&mut self) {
         self.pick_first_tab();
         let ids: Vec<PanelId> = self.panels.iter().map(|p| p.id()).collect();
         self.active = tab_on_open(self.popups.current(Self::now_ms()), &ids, self.active);
+        if self.game().is_some_and(|r| r.alarm.is_some()) {
+            self.active = ids.iter().position(|i| *i == PanelId::Game).unwrap_or(self.active);
+        }
         if self.asked.is_some() {
             // It says so on the closed island: that is what is looked for.
             self.active = ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(self.active);
@@ -1634,6 +1746,7 @@ impl App {
             return;
         }
         self.sync_question();
+        self.sync_phone();
         if self.panels[self.active].id() == PanelId::Ai {
             // Seen in the chat and left for later: the line stays, the card doesn't come again.
             self.waiting.retain(|k| !matches!(k, PopupKind::Ask(_)));
@@ -2010,6 +2123,10 @@ impl App {
                 self.on_tool(&n);
                 self.route_to_panels(&AppEvent::Tool(n));
             }
+            AppEvent::Send(n) => {
+                self.on_send(&n);
+                self.route_to_panels(&AppEvent::Send(n));
+            }
             AppEvent::Shelf(n) => {
                 self.on_shelf(&n);
                 self.route_to_panels(&AppEvent::Shelf(n));
@@ -2037,11 +2154,25 @@ impl App {
                 self.route_to_panels(&e);
             }
             AppEvent::ShowRequested => self.set_paused(false),
+            AppEvent::MusicLevels(l) => {
+                if self.listener.is_some() && let Err(e) = self.visual.bar_levels(l) {
+                    log::debug(&format!("bars failed: {e}"));
+                }
+            }
+            AppEvent::Game(n) => {
+                self.route_to_panels(&AppEvent::Game(n));
+                // The game may be over, and game mode with it.
+                self.sync_game();
+                self.sync_heat();
+            }
             AppEvent::ConfigError(e) => {
                 log::debug(&format!("config.toml: {e}"));
                 self.push_popup(PopupKind::Error(e.to_string()));
             }
             AppEvent::AudioDeviceChanged => {
+                // The music goes on elsewhere: heard anew there.
+                self.listener = None;
+                self.update_bars();
                 if let Some(a) = &mut self.audio {
                     a.rebind();
                 }
@@ -2080,7 +2211,6 @@ impl App {
             | AppEvent::Notifications(_)
             | AppEvent::NotificationAccess(_)
             | AppEvent::Agent(_)
-            | AppEvent::Game(_)
             | AppEvent::Controls(_) => self.route_to_panels(&e),
             AppEvent::Volume { .. }
             | AppEvent::MicMuted(_)
@@ -2272,12 +2402,13 @@ impl App {
     fn tell_tabs(&self) {
         let has = |id| self.panels.iter().any(|p| p.id() == id);
         crate::shelf::drop::set_tabs(has(PanelId::Shelf), has(PanelId::Tools));
+        crate::send::drop::set_tab(has(PanelId::Send));
     }
 
     /// Foreground hooks run only when something depends on them.
     fn update_foreground_watch(&self) {
         let i = &self.cfg.current.island;
-        if self.in_game || i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || taskbar::enabled() {
+        if self.in_game || self.watches_for_games() || i.hide_in_fullscreen || i.fullscreen_clock || i.dodge != Dodge::Off || taskbar::enabled() {
             foreground::start(self.hwnd());
         } else {
             foreground::stop();
@@ -2377,7 +2508,7 @@ impl App {
             }
             return;
         }
-        if self.popups.question().is_some() {
+        if self.popups.asks() {
             // Its buttons are there to be pressed: it stays below the pointer.
             if inside {
                 self.popups.hold(now + ASK_HOLD_MS);
@@ -2630,6 +2761,7 @@ impl App {
                     self.follow_cursor();
                 }
                 self.on_foreground();
+                self.look_for_game();
                 taskbar::on_foreground();
                 Some(LRESULT(0))
             }
@@ -2787,6 +2919,7 @@ impl App {
                 }
                 foreground::refresh_hook();
                 self.on_foreground();
+                self.look_for_game();
                 taskbar::on_foreground();
                 Some(LRESULT(0))
             }
@@ -2878,6 +3011,10 @@ impl App {
                     Some(Job::Screenshot) => self.take_shot(false),
                     Some(Job::ToggleIsland) if self.picker.is_none() => self.toggle_island(),
                     Some(Job::Game) => self.toggle_game(),
+                    Some(Job::Cool) => {
+                        self.tell_game(crate::game::panel::GameAction::Cool);
+                        self.sync_heat();
+                    }
                     _ => {}
                 }
                 Some(LRESULT(0))
@@ -3036,6 +3173,11 @@ impl App {
                 // DefWindowProc must still run for WM_INPUT cleanup.
                 None
             }
+            // The app that is replaced by an update goes another way (`is_being_closed`).
+            WM_ENDSESSION if wparam.0 != 0 => {
+                self.panels.iter_mut().for_each(|p| p.on_shutdown());
+                None
+            }
             WM_POWERBROADCAST => {
                 if let Some(b) = sources::brightness_from_broadcast(wparam, lparam) {
                     if self.brightness_primed {
@@ -3045,7 +3187,7 @@ impl App {
                 }
                 Some(LRESULT(1))
             }
-            WM_LBUTTONUP if self.popups.question().is_some() && self.size == SizeClass::Ask => {
+            WM_LBUTTONUP if self.popups.asks() && self.size == SizeClass::Ask => {
                 let (x, y) = self.dip_from_lparam(lparam);
                 if !self.shrinking {
                     self.answer_popup(x, y);
@@ -3550,6 +3692,175 @@ mod tests {
         assert_eq!(power::active(), Some(before));
     }
 
+    /// A game's window comes to the front and goes again (a copy of these tests
+    /// under a game's name, `found::tests::stand_in_game`): game mode comes on
+    /// and goes with it, nobody having touched it.
+    #[test]
+    #[ignore = "opens an island and a small window for some seconds, and switches the power plan"]
+    fn live_a_game_starts() {
+        use crate::game::power::{self, Mode};
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW, MSG, PM_REMOVE, PeekMessageW};
+        let exe = std::env::temp_dir().join("np-stand-in-game.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut cfg = Config::default();
+        (cfg.preview.enabled, cfg.general.updates, cfg.general.show_tray_icon) = (false, false, false);
+        cfg.panels = vec!["game".into(), "widgets".into()];
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key, cfg.game.key) = Default::default();
+        cfg.game.games = vec!["np-stand-in-game.exe".into()];
+        // The user's own apps are none of a test's business.
+        cfg.game.calm = false;
+        let before = power::active().unwrap();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App) };
+        let until = |what: &str, secs: u64, done: &dyn Fn() -> bool| {
+            let from = std::time::Instant::now();
+            while from.elapsed().as_secs() < secs {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                if done() {
+                    println!("{what}: after {:.1} s", from.elapsed().as_secs_f32());
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        };
+        until("settled", 1, &|| false);
+        assert!(!app().in_game);
+        let mut game = std::process::Command::new(&exe).args(["stand_in_game", "--ignored"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        unsafe {
+            let _ = AllowSetForegroundWindow(game.id());
+        }
+        if !until("on, by coming to the front", 3, &|| app().in_game) {
+            // The screen is locked, or Windows kept another window in front.
+            println!("told what is in front");
+            app().on_front(game.id());
+        }
+        assert!(app().in_game, "it didn't come on");
+        assert!(until("another plan", 3, &|| power::active().and_then(Mode::of) != Some(Mode::Balance)));
+        assert_eq!(app().size, SizeClass::Game);
+        assert!(until("off", 20, &|| !app().in_game), "it didn't go with the game");
+        game.wait().unwrap();
+        until("plan back", 3, &|| power::active() == Some(before));
+        assert_eq!(power::active(), Some(before));
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_file(&exe);
+    }
+
+    /// A phone (a thread here) wants to send a file: the closed island asks, a
+    /// click on "Terima" lets it in, and the file is there. Then a file is dropped
+    /// for it. Nothing leaves this PC.
+    /// cargo test live_phone -- --ignored --nocapture
+    #[test]
+    #[ignore = "shows the island for some seconds"]
+    fn live_phone() {
+        use crate::send::{News, panel::{SendAction, TEST_ADDRESS, folder}};
+        use std::io::{Read, Write};
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW};
+        let mut cfg = Config::default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.game.auto = false;
+        cfg.popups.volume = false;
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key, cfg.game.key) = Default::default();
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        let until = |most: u64, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(most);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        };
+        let take = |name: &str| {
+            let r = app().target_rect;
+            let shot = tools::capture::grab(RectI { left: r.left, top: r.top, right: r.right, bottom: r.bottom }).unwrap();
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("phone-{name}-{}x{}.raw", r.width(), r.height())), shot.px).unwrap();
+            }
+        };
+        until(1000, &|| false);
+        let ids: Vec<PanelId> = app().panels.iter().map(|p| p.id()).collect();
+        app().active = ids.iter().position(|i| *i == PanelId::Send).unwrap();
+        app().with_active(|p, ctx| {
+            p.on_open(ctx);
+            // Not waited for, as if somebody had stayed on it.
+            p.on_action(&Action::Send(SendAction::Again), ctx);
+            p.on_close(ctx);
+        });
+        let way = TEST_ADDRESS.lock().unwrap().clone();
+        let (host, path) = way.strip_prefix("http://").unwrap().split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap();
+        let call = move |method: &str, to: &str, cookie: &str, body: &[u8]| {
+            let mut c = std::net::TcpStream::connect(&host).unwrap();
+            c.write_all(format!("{method} {path}{to} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).unwrap();
+            c.write_all(body).unwrap();
+            let mut all = String::new();
+            let _ = c.read_to_string(&mut all);
+            all
+        };
+        let front = unsafe { GetForegroundWindow() };
+        let phone = std::thread::spawn(move || {
+            let page = call("GET", "", "", b"");
+            let cookie = page.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
+            let said = call("POST", "ask", &cookie, br#"{"n":1,"bytes":9}"#);
+            let batch: String = said.split("\"batch\":").nth(1).unwrap_or_default().chars().take_while(char::is_ascii_digit).collect();
+            let sent = call("POST", &format!("up?b={batch}&name=dari%20hp.txt"), &cookie, b"isi  file");
+            (said.contains("true") && sent.contains("200 OK"), call("GET", "state?v=1", &cookie, b""))
+        });
+        assert!(until(4000, &|| app().size == SizeClass::Ask), "nobody was asked: {:?}", app().size);
+        until(900, &|| false);
+        take("1-asked");
+        assert!(unsafe { GetForegroundWindow() } == front, "the question took the keyboard");
+        let hit = app().hits.iter().find(|h| matches!(h.action, Action::Send(SendAction::Answer(_, true)))).expect("no Terima").rect;
+        let (region, s) = (island_region(app().target_rect, app().window_rect), app().monitor.scale);
+        let (x, y) = (region.left + ((hit.x + hit.w / 2.0) * s) as i32, region.top + ((hit.y + hit.h / 2.0) * s) as i32);
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            unsafe { SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize))) };
+        }
+        let there = folder().unwrap().join("dari hp.txt");
+        assert!(until(4000, &|| there.exists()), "the file didn't come");
+        assert!(until(3000, &|| app().size == SizeClass::Popup), "nobody was told: {:?}", app().size);
+        until(500, &|| false);
+        take("2-there");
+        assert_eq!(std::fs::read(&there).unwrap(), b"isi  file");
+        assert!(until(6000, &|| !app().size.is_popup()));
+        // Dropped on the closed island: the tab opens, and has it for the phone.
+        app().on_event(AppEvent::Send(News::Dropped { files: vec![there.to_string_lossy().into_owned()], x: 0, y: 0 }));
+        assert!(until(2000, &|| app().size == SizeClass::Expanded));
+        until(700, &|| false);
+        take("3-dropped");
+        assert!(app().hits.iter().any(|h| matches!(h.action, Action::Send(SendAction::TakeBack(_)))), "{:?}", app().hits);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(18);
+        assert!(until(18_000, &|| phone.is_finished() || std::time::Instant::now() > end));
+        let (sent, offers) = phone.join().unwrap();
+        assert!(sent && offers.contains("dari hp.txt"), "{offers}");
+        app().collapse();
+        until(600, &|| false);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        std::fs::remove_dir_all(folder().unwrap()).unwrap();
+    }
+
     /// Two questions of an agent on the closed island: the first is allowed on
     /// the card, the second is left alone until it is a line, then opened and
     /// refused in the chat. Pictures of the screen go to NP_SHOTS. Claude Code
@@ -3929,7 +4240,7 @@ mod tests {
         };
         flush();
         println!("flushed: {}", memory());
-        for id in [PanelId::Notes, PanelId::Music, PanelId::Game, PanelId::Search, PanelId::Ai, PanelId::Calendar, PanelId::Widgets, PanelId::Wallpapers, PanelId::Tools, PanelId::Shelf, PanelId::TaskMgr, PanelId::ScreenTime, PanelId::Clipboard, PanelId::Notifications, PanelId::Controls] {
+        for id in [PanelId::Notes, PanelId::Music, PanelId::Game, PanelId::Search, PanelId::Ai, PanelId::Calendar, PanelId::Widgets, PanelId::Wallpapers, PanelId::Tools, PanelId::Shelf, PanelId::Send, PanelId::TaskMgr, PanelId::ScreenTime, PanelId::Clipboard, PanelId::Notifications, PanelId::Controls] {
             for _ in 0..40 {
                 open();
                 app().select_tab(PanelId::Todo);

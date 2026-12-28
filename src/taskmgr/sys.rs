@@ -206,26 +206,65 @@ impl Pdh {
 
     /// (instance name, utilisation %) for every GPU engine instance.
     pub fn gpu_instances(&self) -> Vec<(String, f64)> {
-        let Some(c) = self.gpu else { return Vec::new() };
-        let (mut size, mut count) = (0u32, 0u32);
-        let st = unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, None) };
-        if st != PDH_MORE_DATA || size == 0 {
-            return Vec::new();
+        self.gpu.map(rows).unwrap_or_default()
+    }
+}
+
+/// (instance name, value) for every instance of a counter.
+fn rows(c: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    let (mut size, mut count) = (0u32, 0u32);
+    let st = unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, None) };
+    if st != PDH_MORE_DATA || size == 0 {
+        return Vec::new();
+    }
+    // u64 storage keeps the item array 8-byte aligned.
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+    if unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) } != 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(items, count as usize) }
+        .iter()
+        .filter(|i| i.FmtValue.CStatus == 0)
+        .map(|i| {
+            let name = unsafe { i.szName.to_string() }.unwrap_or_default();
+            (name, unsafe { i.FmtValue.Anonymous.doubleValue })
+        })
+        .collect()
+}
+
+/// What Windows counts of the energy its parts take, in milliwatts.
+pub struct EnergyMeter {
+    query: PDH_HQUERY,
+    power: PDH_HCOUNTER,
+}
+
+impl EnergyMeter {
+    /// None on PCs whose Windows has no such counter.
+    pub fn open() -> Option<EnergyMeter> {
+        let mut m = EnergyMeter { query: PDH_HQUERY::default(), power: PDH_HCOUNTER::default() };
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut m.query) } != 0 {
+            std::mem::forget(m);
+            return None;
         }
-        // u64 storage keeps the item array 8-byte aligned.
-        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) } != 0 {
-            return Vec::new();
+        // From here on dropping it closes the query.
+        if unsafe { PdhAddEnglishCounterW(m.query, w!("\\Energy Meter(*)\\Power"), 0, &mut m.power) } != 0 {
+            return None;
         }
-        unsafe { std::slice::from_raw_parts(items, count as usize) }
-            .iter()
-            .filter(|i| i.FmtValue.CStatus == 0)
-            .map(|i| {
-                let name = unsafe { i.szName.to_string() }.unwrap_or_default();
-                (name, unsafe { i.FmtValue.Anonymous.doubleValue })
-            })
-            .collect()
+        unsafe { PdhCollectQueryData(m.query) };
+        Some(m)
+    }
+
+    /// The average since the last time.
+    pub fn read(&self) -> Vec<(String, f64)> {
+        unsafe { PdhCollectQueryData(self.query) };
+        rows(self.power)
+    }
+}
+
+impl Drop for EnergyMeter {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
     }
 }
 
@@ -269,9 +308,21 @@ pub fn npu_luids() -> Vec<u32> {
     }
 }
 
+pub fn gpu_temperature(luid: LUID) -> Option<u32> {
+    gpu_perf(luid)?.temperature
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuPerf {
+    pub temperature: Option<u32>,
+    /// The part of its limit it takes, 1 for all of it.
+    pub power: Option<f32>,
+    pub fan_rpm: u32,
+}
+
 /// What Windows' own Task Manager reads (documented in d3dkmthk.h).
 /// NVIDIA's library gives the same, but leaves 20 MB behind when unloaded.
-pub fn gpu_temperature(luid: LUID) -> Option<u32> {
+pub fn gpu_perf(luid: LUID) -> Option<GpuPerf> {
     #[repr(C)]
     struct Open {
         luid: LUID,
@@ -291,6 +342,7 @@ pub fn gpu_temperature(luid: LUID) -> Option<u32> {
         index: u32,
         memory: [u64; 5],
         fan_rpm: u32,
+        /// In tenths of a percent.
         power: u32,
         /// In tenths of a degree.
         temperature: u32,
@@ -315,7 +367,11 @@ pub fn gpu_temperature(luid: LUID) -> Option<u32> {
         read
     };
     // Drivers that can't tell say 0.
-    (read && perf.temperature > 0).then_some((perf.temperature + 5) / 10)
+    read.then(|| GpuPerf {
+        temperature: (perf.temperature > 0).then_some((perf.temperature + 5) / 10),
+        power: (perf.power > 0).then_some(perf.power as f32 / 1000.0),
+        fan_rpm: perf.fan_rpm,
+    })
 }
 
 /// Full Win32 path of a process's exe (None for protected processes).

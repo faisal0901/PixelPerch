@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use super::watch::Counter;
-use super::{DAYS, Log, MINUTE, Used, time_text, week};
+use super::{DAYS, Log, MINUTE, Used, report, time_text, week};
 use crate::calendar::dates::{Day, distance};
 use crate::clipboard::panel::{clear_confirmed, tick_ms};
 use crate::config::{Rgba, data_dir};
@@ -36,6 +36,9 @@ const DANGER: Rgba = Rgba(0xFF, 0x6B, 0x62, 0xFF);
 const GLYPH_APP: char = '\u{E7AC}';
 const GLYPH_DELETE: char = '\u{E74D}';
 const GLYPH_TIME: char = '\u{E823}';
+const GLYPH_REPORT: char = '\u{E8A5}';
+/// The line with the electricity, when there is one.
+const ENERGY_H: f32 = 17.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimeAction {
@@ -45,6 +48,8 @@ pub enum TimeAction {
     Week,
     /// Forget everything; only the second click does it.
     Clear,
+    /// Open the day's report as a text file.
+    Report,
 }
 
 /// What is looked at.
@@ -73,7 +78,7 @@ fn faint(c: Rgba, a: u8) -> Rgba {
 impl TimePanel {
     /// It is counted from the start, whether the tab is opened or not.
     pub fn new() -> Self {
-        TimePanel { counter: Some(Counter::start(data_dir().join("screentime.json"))), ..Self::bare() }
+        TimePanel { counter: Some(Counter::start(data_dir().join("screentime.json"), data_dir().join("laporan"))), ..Self::bare() }
     }
 
     fn bare() -> Self {
@@ -125,6 +130,9 @@ impl TimePanel {
         } else {
             let b = RectF { x: end - 26.0, w: 26.0, h: PILL_H, ..r };
             p.icon(GLYPH_DELETE, b, 12.0, theme.subtext);
+            let r = RectF { x: b.x - b.w, ..b };
+            p.icon(GLYPH_REPORT, r, 12.0, theme.subtext);
+            hits.push(HitRegion { rect: r, action: Action::Time(TimeAction::Report), drag: false });
             b
         };
         hits.push(HitRegion { rect: bin, action: Action::Time(TimeAction::Clear), drag: false });
@@ -139,7 +147,12 @@ impl TimePanel {
             Shown::Today => Day::from_number(today).text("dddd d MMMM"),
             Shown::Day(d) => format!("{}, {}", Day::from_number(d).text("dddd"), distance(Day::from_number(d), Day::from_number(today)).to_lowercase()),
         };
-        p.text(&about, RectF { y: r.y + 33.0, h: 18.0, ..r }, &TextStyle { size: 12.0, color: theme.subtext, ..TextStyle::default() });
+        let st = TextStyle { size: 12.0, color: theme.subtext, ..TextStyle::default() };
+        p.text(&about, RectF { y: r.y + 33.0, h: 18.0, ..r }, &st);
+        if let Some(kwh) = self.log.kwh(self.days(today)) {
+            let words = format!("\u{B1}{}, {}", report::kwh(kwh), report::rupiah(kwh * report::cfg().price));
+            p.text(&words, RectF { y: r.y + 33.0 + ENERGY_H, h: 18.0, ..r }, &st);
+        }
     }
 
     /// The last days as bars; a click shows one's apps.
@@ -231,7 +244,9 @@ impl Panel for TimePanel {
         let left = if stands { RectF { h: (area.h * 0.44).min(236.0), ..area } } else { RectF { w: LEFT_W, ..area } };
         self.draw_head(p, left, today, hits);
         self.draw_total(p, RectF { x: left.x + 2.0, y: left.y + PILL_H + 8.0, w: left.w - 2.0, ..left }, today);
-        let top = PILL_H + 8.0 + 58.0;
+        // The days' bars stay where they are, whichever day is looked at.
+        let energy = if self.log.kwh(week(today)).is_some() { ENERGY_H } else { 0.0 };
+        let top = PILL_H + 8.0 + 58.0 + energy;
         self.draw_days(p, RectF { y: left.y + top, h: left.h - top, ..left }, today, hits);
         let apps = if stands {
             let y = left.y + left.h + GAP;
@@ -245,6 +260,14 @@ impl Panel for TimePanel {
 
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
         let Action::Time(a) = a else { return false };
+        if *a == TimeAction::Report {
+            let today = Day::today().number();
+            let day = if let Shown::Day(d) = self.shown { d } else { today };
+            if let Some(file) = self.counter.as_ref().and_then(|c| c.report(day)) {
+                crate::controls::system::open(&file.to_string_lossy());
+            }
+            return false;
+        }
         self.scroll = 0.0;
         match a {
             TimeAction::Today => self.shown = Shown::Today,
@@ -252,6 +275,7 @@ impl Panel for TimePanel {
             TimeAction::Day(d) if *d == Day::today().number() => self.shown = Shown::Today,
             TimeAction::Day(d) => self.shown = Shown::Day(*d),
             TimeAction::Clear if !clear_confirmed(self.clear_armed, tick_ms()) => self.clear_armed = Some(tick_ms()),
+            TimeAction::Report => {}
             TimeAction::Clear => {
                 self.clear_armed = None;
                 self.counter.iter().for_each(Counter::clear);
@@ -263,6 +287,10 @@ impl Panel for TimePanel {
 
     fn on_event(&mut self, _e: &AppEvent, _ctx: &mut Ctx) -> bool {
         false
+    }
+
+    fn on_shutdown(&mut self) {
+        self.counter.iter().for_each(Counter::finish);
     }
 
     fn tick_ms(&self) -> Option<u32> {
@@ -315,6 +343,9 @@ mod tests {
             for (name, _, _, minutes) in apps {
                 t.log.add(today - back, &App { name: name.into(), exe: String::new() }, minutes * 600 * part);
             }
+        }
+        for (back, minutes) in [(3, 420), (2, 300), (1, 510), (0, 380)] {
+            t.log.awake(today - back, 480, minutes * 60_000, Some(206.0), None);
         }
         for (name, minutes) in [("Chat", 185), ("Music", 142), ("Browser", 75), ("Code editor", 34)] {
             t.log.add_behind(today, name, minutes * 60_000);

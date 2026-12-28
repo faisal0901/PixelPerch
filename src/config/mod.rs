@@ -333,15 +333,15 @@ impl Theme {
 }
 
 /// Every tab, in the usual order.
-pub const PANELS: [&str; 16] = [
-    "music", "game", "search", "ai", "calendar", "todo", "notes", "widgets", "wallpapers", "tools", "shelf", "taskmgr", "screentime", "clipboard", "notifications", "controls",
+pub const PANELS: [&str; 17] = [
+    "music", "game", "search", "ai", "calendar", "todo", "notes", "widgets", "wallpapers", "tools", "shelf", "send", "taskmgr", "screentime", "clipboard", "notifications", "controls",
 ];
 
 /// Which tabs there were when `panels` was written.
-pub const PANELS_VERSION: u32 = 3;
+pub const PANELS_VERSION: u32 = 4;
 
 /// Tabs that came later, and with which version.
-const LATER_PANELS: [(&str, u32); 5] = [("notes", 1), ("shelf", 1), ("screentime", 1), ("todo", 2), ("game", 3)];
+const LATER_PANELS: [(&str, u32); 6] = [("notes", 1), ("shelf", 1), ("screentime", 1), ("todo", 2), ("game", 3), ("send", 4)];
 
 /// `list` with the tab `name` after the one it usually comes after (or the
 /// next one before that which is there).
@@ -442,6 +442,8 @@ pub struct MusicCfg {
     pub icons_only: bool,
     /// The time between the cover and the bars on the closed island (#57).
     pub clock: bool,
+    /// The bars only sway, without listening to the music.
+    pub plain_bars: bool,
 }
 
 /// The AI tab (#27): which of the well-known assistants it shows, and the
@@ -731,6 +733,9 @@ pub struct TaskbarCfg {
     pub badges: bool,
     /// Icons grow under the pointer.
     pub zoom: bool,
+    /// With `look = "dock"`: a window minimised with its button is drawn into
+    /// its icon, and comes out of it again.
+    pub genie: bool,
     /// How fast it moves.
     pub speed: BarSpeed,
     /// On a dock down a side: start its icons at the top or centre them.
@@ -802,6 +807,7 @@ impl Default for TaskbarCfg {
             tray: BarMonitors::Primary,
             badges: true,
             zoom: true,
+            genie: false,
             speed: BarSpeed::Normal,
             vertical_align: VerticalAlign::Centre,
             desktop: false,
@@ -958,12 +964,46 @@ pub struct GameCfg {
     /// Switches game mode on and off from any app: over a game the island
     /// can't be opened.
     pub key: Hotkey,
+    /// To Low, taken only while game mode warns of a hot processor.
+    pub cool_key: Hotkey,
+    /// It comes on when a game does, and goes with it.
+    pub auto: bool,
+    /// Games Windows doesn't know as such: `["minecraft.exe"]`.
+    pub games: Vec<String>,
+    /// Apps behind a game get a lower priority until it is over.
+    pub calm: bool,
+    /// But not these: `["blender.exe"]`.
+    pub leave: Vec<String>,
 }
 
 impl Default for GameCfg {
     fn default() -> Self {
-        Self { key: Hotkey::parse("ctrl+alt+g").unwrap_or_default() }
+        Self { key: Hotkey::parse("ctrl+alt+g").unwrap_or_default(), cool_key: Hotkey::parse("ctrl+alt+l").unwrap_or_default(), auto: true, games: Vec::new(), calm: true, leave: Vec::new() }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScreenTimeCfg {
+    /// Writes each day's report into `data\laporan`, also when the PC goes off.
+    pub report: bool,
+    /// Rupiah a kilowatt hour. At first PLN's for 1300 and 2200 VA (December
+    /// 2026); 900 VA without subsidy is 1352, 3500 VA and more 1699.53.
+    pub price: f64,
+}
+
+impl Default for ScreenTimeCfg {
+    fn default() -> Self {
+        Self { report: true, price: 1444.7 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SendCfg {
+    /// Phones that were let in once may come again without the code, and the
+    /// PC can be reached from the same Wi-Fi all the time for that.
+    pub remember: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1006,6 +1046,8 @@ pub struct Config {
     pub screenshots: ScreenshotsCfg,
     pub ai: AiCfg,
     pub game: GameCfg,
+    pub screentime: ScreenTimeCfg,
+    pub send: SendCfg,
 }
 
 impl Default for Config {
@@ -1031,6 +1073,8 @@ impl Default for Config {
             screenshots: ScreenshotsCfg::default(),
             ai: AiCfg::default(),
             game: GameCfg::default(),
+            screentime: ScreenTimeCfg::default(),
+            send: SendCfg::default(),
         };
         c.add_builtin_themes();
         c
@@ -1381,11 +1425,12 @@ speed = \"quick\"
     #[test]
     fn new_tabs_join_an_older_list_once() {
         let panels = |text: &str| parse(text).unwrap().panels;
-        assert_eq!(panels("panels = [\"controls\", \"calendar\", \"clipboard\"]"), ["game", "controls", "calendar", "todo", "notes", "shelf", "screentime", "clipboard"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]"), ["music", "game", "todo", "notes", "tools", "shelf", "screentime"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 1"), ["music", "game", "todo", "tools"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 2"), ["music", "game", "tools"]);
-        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 3"), ["music", "tools"]);
+        assert_eq!(panels("panels = [\"controls\", \"calendar\", \"clipboard\"]"), ["game", "controls", "calendar", "todo", "notes", "shelf", "send", "screentime", "clipboard"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]"), ["music", "game", "todo", "notes", "tools", "shelf", "send", "screentime"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 1"), ["music", "game", "todo", "tools", "send"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 2"), ["music", "game", "tools", "send"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 3"), ["music", "tools", "send"]);
+        assert_eq!(panels("panels = [\"music\", \"tools\"]\npanels_version = 4"), ["music", "tools"]);
     }
 
     #[test]

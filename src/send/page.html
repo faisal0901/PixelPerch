@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="Kirim ke PC">
+<meta name="theme-color" content="#F4F5F8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101114" media="(prefers-color-scheme: dark)">
+<title>Kirim ke PC</title>
+<style nonce="@NONCE@">
+:root{color-scheme:light dark;--back:#F4F5F8;--card:#FFFFFF;--ink:#1C1C1E;--soft:#5F5F66;--main:#0A5FC2;--line:#DFE2EA}
+@media (prefers-color-scheme:dark){:root{--back:#101114;--card:#1D1E22;--ink:#F5F5F7;--soft:#A9A9B1;--main:#256FCC;--line:#33353B}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--back);color:var(--ink);font:16px/1.45 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;padding:calc(20px + env(safe-area-inset-top)) 20px calc(28px + env(safe-area-inset-bottom))}
+main{max-width:460px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+h1{margin:6px 0 2px;font-size:28px;line-height:1.2;letter-spacing:-.02em}
+h2{margin:18px 0 0;font-size:19px;line-height:1.3}
+button,.pick{font:inherit;font-weight:650;border:0;border-radius:16px;min-height:50px;padding:0 20px;background:var(--main);color:#FFFFFF;cursor:pointer}
+button:disabled,.busy .pick{opacity:.55}
+button:focus-visible,.pick:focus-within,textarea:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.pick{border-radius:24px;padding:26px 20px;display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;font-size:19px}
+.pick small{font-size:14px;font-weight:450}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}
+.card{background:var(--card);border-radius:20px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.soft{color:var(--soft);font-size:14.5px}
+.name{font-weight:650;overflow-wrap:anywhere}
+.said{white-space:pre-wrap;overflow-wrap:anywhere;max-height:9em;overflow:auto}
+textarea{font:inherit;width:100%;min-height:92px;resize:vertical;border:1px solid var(--line);border-radius:14px;padding:12px;background:var(--back);color:var(--ink)}
+progress{width:100%;height:10px;accent-color:var(--main)}
+a.get{display:flex;align-items:center;justify-content:center;min-height:50px;border-radius:16px;background:var(--main);color:#FFFFFF;font-weight:650;text-decoration:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Kirim ke PC</h1>
+<label class="pick"><input id="files" type="file" multiple><span>Pilih foto atau file</span><small>Bisa banyak sekaligus</small></label>
+<div class="card" id="now" role="status" hidden><div class="name" id="what"></div><progress id="bar" max="1" value="0"></progress><div class="soft" id="how"></div></div>
+<div class="card"><label for="words" class="name">Teks atau link</label><textarea id="words" maxlength="50000" placeholder="Tulis atau tempel di sini"></textarea><button id="say">Kirim teks</button></div>
+<h2>Dari PC</h2>
+<div id="offers"></div>
+<div class="card soft" id="none">Belum ada. File yang lu taruh di PC muncul di sini.</div>
+<p class="soft" id="gone" hidden>PC nggak ketemu. Pastiin PixelPerch masih jalan dan HP di WiFi yang sama, terus scan ulang QR-nya.</p>
+</main>
+<script nonce="@NONCE@">
+'use strict';
+const $ = (id) => document.getElementById(id);
+const size = (n) => n < 1e3 ? n + ' B' : n < 1e6 ? Math.round(n / 1e3) + ' KB' : n < 1e9 ? (n / 1e6).toFixed(1).replace('.', ',') + ' MB' : (n / 1e9).toFixed(2).replace('.', ',') + ' GB';
+let busy = false;
+const show = (what, how, part) => { $('now').hidden = false; $('what').textContent = what; $('how').textContent = how; $('bar').hidden = part === undefined; if (part !== undefined) $('bar').value = part; };
+const hold = (on) => { busy = on; document.body.classList.toggle('busy', on); $('files').disabled = on; $('say').disabled = on; };
+const post = async (to, body) => { const r = await fetch(to, { method: 'POST', body: JSON.stringify(body) }); return r.json(); };
+const WHY = { no: 'PC nolak kirimannya.', late: 'PC nggak jawab. Coba lagi.', full: 'Disk PC nggak cukup.', stop: 'PC lagi nggak nerima. Scan ulang QR-nya.' };
+// The PC is asked first; once it has said yes, not again.
+const allowed = async (n, bytes, words) => { show(words, 'Nunggu PC nerima.'); const a = await post('ask', { n, bytes }); if (!a.ok) { show(words, WHY[a.why] || 'PC nggak bisa nerima.'); return null; } return a.batch; };
+const put = (f, batch, told) => new Promise((yes, no) => {
+  const x = new XMLHttpRequest();
+  x.open('POST', 'up?b=' + batch + '&name=' + encodeURIComponent(f.name || 'file'));
+  x.upload.onprogress = (e) => told(e.loaded);
+  x.onload = () => x.status === 200 ? yes() : no(new Error(x.status === 507 ? 'full' : 'stop'));
+  x.onerror = () => no(new Error('cut'));
+  x.send(f);
+});
+$('files').onchange = async () => {
+  const all = [...$('files').files];
+  $('files').value = '';
+  if (!all.length || busy) return;
+  hold(true);
+  const bytes = all.reduce((s, f) => s + f.size, 0), words = all.length === 1 ? all[0].name : all.length + ' file';
+  try {
+    const batch = await allowed(all.length, bytes, words);
+    if (batch !== null) {
+      let done = 0;
+      for (const [i, f] of all.entries()) {
+        await put(f, batch, (n) => show(words, (all.length > 1 ? 'File ' + (i + 1) + ' dari ' + all.length + ', ' : '') + size(done + n) + ' dari ' + size(bytes), bytes ? (done + n) / bytes : 1));
+        done += f.size;
+      }
+      show(words, 'Udah masuk ke PC.', 1);
+    }
+  } catch (e) { show(words, WHY[e.message] || 'Terputus di tengah jalan. Coba kirim lagi.'); }
+  hold(false);
+};
+$('say').onclick = async () => {
+  const text = $('words').value;
+  if (!text.trim() || busy) return;
+  hold(true);
+  try {
+    if (await allowed(0, 0, 'Teks') !== null) { const a = await post('text', { text }); show('Teks', a.ok ? 'Udah disalin di PC, tinggal tempel.' : 'PC nggak bisa nerima.'); if (a.ok) $('words').value = ''; }
+  } catch (e) { show('Teks', 'Terputus. Coba kirim lagi.'); }
+  hold(false);
+};
+const make = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const copy = (text, b) => {
+  // Without https there is only the old way.
+  const t = make('textarea'); t.value = text; t.readOnly = true; document.body.append(t); t.select(); t.setSelectionRange(0, text.length);
+  const ok = document.execCommand('copy'); t.remove(); b.textContent = ok ? 'Tersalin' : 'Tahan teksnya buat nyalin';
+};
+const draw = (offers) => {
+  $('none').hidden = offers.length > 0;
+  $('offers').replaceChildren(...offers.map((o) => {
+    const c = make('div', 'card'); c.style.marginBottom = '12px';
+    if (o.text !== undefined) { c.append(make('div', 'said', o.text)); const b = make('button', '', 'Salin'); b.onclick = () => copy(o.text, b); c.append(b); return c; }
+    const words = make('div'); words.append(make('div', 'name', o.name), make('div', 'soft', size(o.size)));
+    const a = make('a', 'get', 'Simpan ke HP'); a.href = 'get/' + o.id + '/' + encodeURIComponent(o.name); a.setAttribute('download', o.name);
+    c.append(words, a); return c;
+  }));
+};
+// What the PC offers: asked once, and answered when it changes.
+(async () => {
+  let v = 0, missed = 0;
+  for (;;) {
+    try { const r = await fetch('state?v=' + v); if (!r.ok) throw new Error('gone'); const s = await r.json(); if (s.v !== v) draw(s.offers); v = s.v; missed = 0; }
+    catch (e) { missed += 1; await new Promise((r) => setTimeout(r, 2500)); }
+    $('gone').hidden = missed < 3;
+  }
+})();
+</script>
+</body>
+</html>

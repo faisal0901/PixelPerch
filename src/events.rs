@@ -68,6 +68,8 @@ pub enum AppEvent {
     Media(Option<crate::music::MediaSnapshot>),
     /// Where the empty Music tab can start something.
     Players(Vec<crate::music::empty::Found>),
+    /// How high the bars beside a song stand (only while they can be seen).
+    MusicLevels(crate::music::listen::Levels),
     /// Lyrics for (title, artist); empty when none were found.
     Lyrics { key: (String, String), lines: Vec<crate::music::lyrics::LyricLine> },
     /// The weather at `place` (as the user typed it), or why there is none.
@@ -112,6 +114,8 @@ pub enum AppEvent {
     Shelf(crate::shelf::News),
     /// From Claude Code at work, for the Agent tab.
     Agent(crate::agent::run::News),
+    /// For the HP tab.
+    Send(crate::send::News),
     /// For the Game tab.
     Game(crate::game::meter::News),
     /// Take a screenshot once the island is out of the way: of the whole

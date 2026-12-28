@@ -445,8 +445,9 @@ impl Host {
         match tasks::number_action(&g, self.tasks.active()) {
             _ if new_window => self.launch_group(&g),
             TaskClick::Launch | TaskClick::Choose => self.launch_group(&g),
-            TaskClick::Activate(h) => winwatch::activate(h),
-            TaskClick::Minimize(h) => winwatch::minimize(h),
+            TaskClick::Activate(h) | TaskClick::Minimize(h) if self.turn_back(h) => {}
+            TaskClick::Activate(h) => self.bring(i, h),
+            TaskClick::Minimize(h) => self.put_away(i, h),
         }
     }
 
@@ -554,11 +555,12 @@ impl Host {
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return };
         match click_action(&group, self.tasks.active(), winwatch::is_minimised) {
             TaskClick::Launch => {
-                self.hop(i, g);
+                self.starts(i, g);
                 self.launch_group(&group);
             }
-            TaskClick::Activate(h) => winwatch::activate(h),
-            TaskClick::Minimize(h) => winwatch::minimize(h),
+            TaskClick::Activate(h) | TaskClick::Minimize(h) if self.turn_back(h) => {}
+            TaskClick::Activate(h) => self.bring(i, h),
+            TaskClick::Minimize(h) => self.put_away(i, h),
             TaskClick::Choose => {
                 // More windows than fit as previews are listed instead.
                 if let Some(a) = anchor

@@ -36,6 +36,7 @@ mod presence;
 mod preview;
 mod render;
 mod screentime;
+mod send;
 mod search;
 mod taskmgr;
 mod todo;

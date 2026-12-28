@@ -22,6 +22,8 @@ mod drag;
 pub mod drop;
 pub mod explorer;
 pub mod flyout;
+mod away;
+mod genie;
 pub mod geometry;
 pub mod hide;
 pub mod icons;
@@ -367,6 +369,15 @@ struct Host {
     over: drop::DragOver,
     /// Win+1 to 9, while ours replaces Windows' taskbar.
     number_keys: Option<numkeys::NumberKeys>,
+    /// A window on its way into its icon or out of it.
+    going: Option<away::Going>,
+    /// Where windows have their picture taken for that, while the pointer is
+    /// on a dock.
+    stage: Option<genie::Stage>,
+    /// Where windows minimised with their button stood (px).
+    homes: HashMap<isize, RectI>,
+    /// Apps started here that have no window yet.
+    starting: Vec<away::Starting>,
 }
 
 /// Runs `f` on the host unless it is already running; `None` when busy.
@@ -635,6 +646,10 @@ impl Host {
             badges: badges::Badges::default(),
             screens: HashMap::new(),
             press: None,
+            going: None,
+            stage: None,
+            homes: HashMap::new(),
+            starting: Vec::new(),
             flyout_press: None,
             over: drop::DragOver::default(),
             number_keys: None,
@@ -724,6 +739,7 @@ impl Host {
         self.aim_wait = None;
         self.hover = None;
         self.press = None;
+        self.drop_away();
         self.flyout_press = None;
         self.stop_speed();
         self.fading.clear();
@@ -1273,6 +1289,7 @@ impl Host {
         if let Some(p) = &mut self.peek {
             p.step(dt, pace, animate);
         }
+        self.step_away(dt, pace);
         self.leaving.iter_mut().for_each(|p| p.step(dt, pace, animate));
         self.leaving.retain(|p| !p.gone());
         if let Some((key, part)) = self.hover
@@ -1281,7 +1298,7 @@ impl Host {
         {
             self.tip.follow(anchor, &self.bars[i].monitor, self.side, dt, pace, animate);
         }
-        let busy = self.bars.iter().any(|b| b.wave.moving()) || self.peek.as_ref().is_some_and(peek::Peek::moving) || !self.leaving.is_empty() || self.tip.moving();
+        let busy = self.bars.iter().any(|b| b.wave.moving()) || self.peek.as_ref().is_some_and(peek::Peek::moving) || !self.leaving.is_empty() || self.tip.moving() || self.going.is_some();
         match &self.beat {
             Some((frames, ..)) if busy => frames.done(),
             _ => self.beat = None,
@@ -1307,6 +1324,7 @@ impl Host {
         let (groups, active) = (self.tasks.groups().to_vec(), self.tasks.active());
         if f(&mut self.tasks) && (self.tasks.groups() != groups.as_slice() || self.tasks.active() != active) {
             log::debug(&format!("taskbar: {} buttons", self.tasks.groups().len()));
+            self.see_started();
             self.redraw_all();
             self.refresh_flyout();
             self.refresh_peek();
@@ -1321,7 +1339,10 @@ impl Host {
                 self.look_again();
             }
             Some(ShellEvent::Redraw(w)) => self.on_window(w),
-            Some(ShellEvent::Destroyed(w)) => self.update_tasks(|t| t.remove(w)),
+            Some(ShellEvent::Destroyed(w)) => {
+                self.homes.remove(&w);
+                self.update_tasks(|t| t.remove(w));
+            }
             // Our own dock, menus and flyouts coming forward change nothing.
             Some(ShellEvent::Activated(Some(h))) if self.is_ours(h) => {}
             Some(ShellEvent::Activated(w)) => {
@@ -1452,11 +1473,15 @@ impl Host {
         if clicked {
             self.close_peek();
         }
+        if matches!(msg, WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSELEAVE) {
+            self.press_icon(i, None);
+        }
         let open_before = self.open_flyout();
         match msg {
             WM_TIMER if wp.0 == peekbar::TIMER_PEEK => self.on_peek_timer(i),
             WM_TIMER if wp.0 == peekbar::TIMER_AIM => self.on_aim_timer(i),
             WM_TIMER if wp.0 == TIMER_LENS => self.on_lens_timer(i),
+            WM_TIMER if wp.0 == away::TIMER_STAGE => self.on_stage_timer(i),
             WM_APP_NUMBER => self.on_number(wp.0, lp.0 != 0),
             WM_APP_PINS => self.on_windows_pins(),
             WM_APP_NET => self.on_net_changed(),
@@ -1508,6 +1533,7 @@ impl Host {
                 self.start_was_open = hit == Some(BarHit::Start) && winwatch::start_is_open();
                 self.search_was_open = hit == Some(BarHit::Search) && winwatch::search_is_open();
                 self.on_press(i, x, y);
+                self.press_icon(i, hit);
             }
             WM_MOUSEMOVE => {
                 let (x, y) = point(lp);
@@ -1519,6 +1545,7 @@ impl Host {
                     self.on_bar_left(i);
                     return Some(LRESULT(0));
                 }
+                self.warm(i);
                 let r = self.bars[i].rect;
                 self.bars[i].pointer = Some((r.left + x, r.top + y));
                 self.move_lens(i, Some(if self.side.is_vertical() { y } else { x }));
@@ -1561,7 +1588,7 @@ impl Host {
                 if let Some(BarHit::Task(g)) = self.bars[i].hit(x, y)
                     && let Some(group) = self.bar_groups(i).get(g).cloned()
                 {
-                    self.hop(i, g);
+                    self.starts(i, g);
                     self.launch_group(&group);
                 }
             }
@@ -1717,6 +1744,7 @@ impl Drop for Host {
     /// ends the watchdog.
     fn drop(&mut self) {
         self.number_keys = None;
+        self.drop_away();
         // Apps' icons go back to Windows' bar alone before it returns.
         self.tray = None;
         self.tip.hide();
@@ -1928,7 +1956,7 @@ mod tests {
 
     #[test]
     fn the_dock_timers_never_share_an_id() {
-        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET, TIMER_LANG_WATCH, TIMER_NET_LIVE, TIMER_TRAY_MENU, TIMER_RAISE];
+        let ids = [TIMER_CLOCK, TIMER_FADE, TIMER_EXPLORER, TIMER_LENS, TIMER_LOOK, TIMER_SPACE, TIMER_DEAD, TIMER_LANG, TIMER_NET, TIMER_LANG_WATCH, TIMER_NET_LIVE, TIMER_TRAY_MENU, TIMER_RAISE, away::TIMER_STAGE, peekbar::TIMER_PEEK, peekbar::TIMER_AIM];
         let mut seen = std::collections::HashSet::new();
         assert!(ids.iter().all(|i| seen.insert(*i)), "{ids:?}");
         // Win+Space changes it without a reliable word from Windows (#37),

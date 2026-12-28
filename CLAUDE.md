@@ -114,16 +114,37 @@ next start after a crash can all bring it back; uninstalling deletes ours.
 `meter.rs` reads once a second, on its own thread, only while game mode is on or
 the tab is open: load as the Task Manager tab does, temperatures from MSI
 Afterburner's shared memory (`afterburner.rs`; without a driver nobody gets the
-processor's, and Windows' thermal zone says something else), watts and the card's
-fan from there too, the whole PC's watts estimated (`total_power`, always shown
+processor's, and Windows' thermal zone says something else), watts, and the card's
+heat and fan, without it (`watts.rs`, which also knows laptops: on battery the whole
+draw is measured, plugged in the rest is less and the screen in it, a sleeping card
+counts as 0 and is never asked, games start with Balance, and heat is allowed more: Windows' "Energy Meter" counters, and
+`gpu_perf` for NVIDIA, whose limit `nvidia-smi` tells once), else from there too, the whole PC's watts estimated (`total_power`, always shown
 with ±), FPS from ETW
 (`fps.rs`: DXGI, D3D9, and the kernel for Vulkan and OpenGL; nothing goes into the
 game). ETW needs the group "Performance Log Users": the tab's button starts
 `--allow-fps <sid>` as administrator, and it counts from the next sign-in on. The
 closed island is then `SizeClass::Game`, also over a fullscreen app
 (`presence_in_game`) and standing at a side (`draw_standing`). A key switches it
-(`[game] key`), as the island can't be opened over a game. `live_game_mode` shows
-it on the screen, `live_modes` measures the modes, `live_fps` says what is heard.
+(`[game] key`), as the island can't be opened over a game. With `[game] auto` (on
+at first) it comes on by itself when a game's window comes to the front and goes 5
+seconds after the last one has closed (`found.rs`: Roblox, `[game] games`, and the
+list Windows' Game Bar keeps in the registry, only read). Switched off by hand, it
+stays off for that run of the game. `heat.rs` warns once the processor (92°) or the
+graphics card (87°) has been hot for 8 readings: the closed island glows orange
+(`set_pulse`, moved by Windows) and says for 8 seconds of every 40 what helps. Low
+helps the processor only, so only then is `[game] cool_key` ours (`Job::Cool`,
+`sync_heat` in `app.rs`); it isn't remembered (`GameAction::Cool`). There are two modes, and the
+head of the tab always names both (`For`): the cards choose the one picked there, never
+whichever happens to be on, as that was taken for the other one twice. `guard.rs` stands guard while the game
+is in front: every 3 seconds it adds up who takes much of the processor (8% or more,
+told after the game if it was 20 seconds or more, and in the tab), and with `[game] calm` other
+apps get Windows' "below normal" priority, never the game's own folder, Windows, what can
+be heard, `LEAVE` or `[game] leave`. What a slowed app starts is as slow as itself, so
+that is given back too (`give_back`); the list is in `data\calmed.json` first.
+Programs run as administrator can't be reached. `live_guard` tries it with two
+stand-ins, `look_who_would_step_back` only lists.
+`live_a_game_starts` tries the automatic part with a
+stand-in; `live_game_mode` shows it on the screen, `live_modes` measures the modes, `live_fps` says what is heard.
 
 **Panels.** Each tab implements `Panel` (`src/panels/mod.rs`): `draw`,
 `on_open`, `on_close`, `on_action`, `on_event`, and more with defaults
@@ -132,6 +153,32 @@ wheel is over, `holds_open` while it has the keyboard). A tab costs nothing
 while closed: what it needs starts in `on_open` and stops in `on_close`. Two
 work from the start: reminders are waited for (only while there are any), and
 screen time is counted. Both end when their tab is switched off (`Drop`).
+
+**The day's report** (`screentime/report.rs`, this fork's own, Indonesian only).
+Screen time's thread also counts how long the PC is awake and, at each look, the
+watts (`Sensors` in `watch.rs`, from `game/watts.rs`; `energy.rs`; whole PC by `watts::whole`,
+time without watts taken as average). `data\laporan\<date>.txt` tells the day, with
+what a week, a month and a year come to (`usual`: whole days before, days off too).
+It is written every 10 minutes, past midnight, and when Windows shuts down
+(`WM_ENDSESSION`, `Panel::on_shutdown`: no `Drop` runs then). The page icon in the
+tab opens it, the bin deletes the files too. `[screentime] report` and `price`
+(rupiah a kWh; a number that ages: PLN may change it every quarter).
+
+**The Phone tab** (`src/send/`, `PanelId::Send`, this fork's own, Indonesian only).
+A web server of ours (`server.rs`) with one page (`page.html`); the phone gets its address
+from a QR code (`qr.rs`, our own encoder, versions 1 to 6; check changes with a reader
+that isn't ours: `write_some` writes codes as text). It listens on the PC's home address
+only (`lan.rs`: no VPN, no virtual adapter), never on all of them, and answers only
+to private addresses, its own `Host` and `Origin`, and a 128-bit token in the path. A
+phone is known by a cookie, and may send only after "Terima" (`PopupKind::Phone`,
+`sync_phone` in `app.rs`, or in the tab). Names are cleaned (`clean_name`), files written
+beside their place first, never over another, and marked as from outside
+(`Zone.Identifier`); nothing is ever opened. The door opens once somebody has stayed on
+the tab (`SETTLED`: the firewall asks at the first `bind`) and closes 2 minutes after
+the tab without a phone, 5 after one was last heard (`quiet`). With `[send] remember`
+it stays open, with the token and phones sealed in `data\hp.dat`. In tests it is on
+127.0.0.1, where the firewall asks nobody. `live_phone` shows the whole way on the
+island, `live_door` waits for a real browser.
 
 To add a tab: a variant in `PanelId` (names, title, glyph), a line in
 `make_panel` (`app.rs`), its `Action` variant (`ui/hit.rs`), its place in
@@ -150,6 +197,14 @@ that read a lot wait a moment after opening (`OPEN_FIRST` in `wallpaper/mod.rs`,
 `settled` in `taskmgr/sampler.rs`), so turning past them reads nothing. The GPU's
 temperature comes from Windows (`gpu_temperature` in `taskmgr/sys.rs`):
 NVIDIA's library leaves 20 MB behind when it is unloaded.
+
+**The bars beside a song** (`music/listen.rs`, this fork's own) follow what the
+speakers play: a WASAPI loopback on a thread of its own, four bands, about 30 times
+a second, and only while the bars are on the screen (`update_bars`). They hear the
+whole PC, not one player. Nothing is kept or sent. With `[music] plain_bars` they
+move by themselves as before and nothing listens. The thin line (`[island]
+music_line`) and game mode show no bars. `live_listening` prints what is heard,
+`live_the_glow_and_the_bars_do_as_they_are_told` measures both on the screen.
 
 **A lost graphics device** (`render/lost.rs`): after a driver restart everything
 made with the old device is dead, so the app starts again by itself once there
@@ -178,7 +233,7 @@ comments and order stay.
 | `app.rs`, `layout.rs`, `presence.rs`, `monitors.rs` | the island: sizes, when it hides, goes slim or opens, which screen |
 | `window/` | the overlay window, tray icon, hotkeys, keyboard hooks, watching other windows |
 | `render/`, `ui/` | compositor visuals, devices, pictures; painter, tabs, text field, logos |
-| `music/`, `search/`, `ai/`, `calendar/` (with reminders), `todo/`, `notes/`, `widgets/`, `wallpaper/`, `tools/`, `shelf/`, `taskmgr/`, `screentime/`, `clipboard/`, `notifications/`, `controls/` | one per tab |
+| `music/`, `search/`, `ai/`, `calendar/` (with reminders), `todo/`, `notes/`, `widgets/`, `wallpaper/`, `tools/`, `shelf/`, `send/`, `taskmgr/`, `screentime/`, `clipboard/`, `notifications/`, `controls/` | one per tab |
 | `popups/` | volume, brightness, Caps Lock and so on, and keeping Windows' own popups away |
 | `preview/` | Space on a file in Explorer |
 | `taskbar/` | the dock |
@@ -233,6 +288,21 @@ copies ask the newest release for `update-arm64.json`.
   pictures (`Peek::step`), as Windows draws those by itself. Menus and tips pop on
   soft springs (`soften`). `live_the_docks_own_look` shows it all and counts the
   frames; `picture_big_dock` draws it.
+- **A window into its icon and out of it** (`genie.rs`, `away.rs`; `[taskbar] genie`, off
+  at first: its owner found the dock not answering with it on, which `live_clicks`
+  could not repeat; only with the dock's own look, only for clicks on the dock and its previews, and
+  Win+number). A DWM thumbnail draws the window, minimised or not, on a cloaked window
+  of ours (`Stage`), Windows.Graphics.Capture takes one frame of that, and Direct2D
+  bends it row by row in a window below the dock and the island (`Veil`). Bending
+  with thumbnails alone took 80 microseconds a strip: too slow. The capture takes 80 ms to
+  set up, so the stage is there from when the pointer comes to the dock until 5 s
+  after it left (`TIMER_STAGE`); it has room for one frame, so an old one must be
+  taken out first (`Stage::clear`). The window's own animation is off meanwhile
+  (`DWMWA_TRANSITIONS_FORCEDISABLED`) and must be put back (`Drop for Genie`). Where
+  it can't be done (programs run as administrator, fullscreen, a snapped window
+  minimised elsewhere, no picture in time) Windows does it as always. An app that is
+  started hops until it has a window (`see_started`), at most 8 s. `live_genie` says
+  how long it all takes, `live_away` tries it on a dock.
 
 - **Hiding Windows' taskbar** (`explorer.rs`): it is set to auto-hide and its
   windows are hidden. What it was before goes into `data\taskbar-hidden.txt`
@@ -463,7 +533,7 @@ it.
 - **The shelf never copies, moves or deletes files itself.** It keeps paths. What
   it is given is never taken as a move; dragged out, the target copies, or
   moves when the user has chosen that.
-- **Screen time** knows apps by name and minutes only: no titles, no addresses.
+- **Screen time** knows apps by name, minutes and (this fork) electricity only: no titles, no addresses.
   Background time counts only apps that were in front in the kept days (most of
   what runs is no app), never Windows' own, and only while someone is there.
 - **Updates are never silent** and always signed.
@@ -502,7 +572,8 @@ it.
   is one more thing to watch all the time); lyrics from files or players (#243);
   downloaded icons for websites in the AI tab (#249); a see-through island
   (#198); a second window (#152), a tour (#153), Spotify playlists (#155); window
-  animations and magnification (#222, #224 to #230); and snow.
+  animations and magnification (#222, #224 to #230: this fork's dock has one, its
+  owner asked for it); and snow.
 - **Declined in the days before 1.4.0:** a button per window ("never combine",
   #286); dragging tray icons out of "^" (#287, asked again); checks made for one
   player only, such as Spotify (#290); the island on every screen (#291: one, that
@@ -717,9 +788,18 @@ The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
 
 - The dock's own look at the top, left and right was only seen not to crash, and
   never with two screens or at another scale than 100%.
+- The Phone tab was tried with Chrome at a phone's size and with our own tests, never
+  with a real phone, nor through Windows' firewall.
+- The genie was tried with one window of a test program, on one screen at 100%, with the
+  dock at the bottom; the other sides only as logic, and never on Windows 10.
+- Game mode coming on by itself was only tried with a stand-in, on a locked screen.
+- The warning of heat was tried with made-up readings, never on a PC that was hot.
 - Game mode's FPS were heard from one DirectX game (Roblox, a steady 60); D3D9,
   Vulkan and OpenGL games were only tested as logic.
-- The whole PC's watts (`total_power`) were never held against a meter.
+- Watts without Afterburner (`watts.rs`) were only read on one Intel PC with an
+  NVIDIA card. Nothing of what is different on a laptop was tried on one: only as logic.
+- The whole PC's watts (`total_power`) were never held against a meter, so neither
+  were the report's kWh and rupiah.
 - An update of the Store's copy through the Store.
 - Two screens with different scales have only been tested as logic, and so have
   the choices for several screens (#184, #185, #213).

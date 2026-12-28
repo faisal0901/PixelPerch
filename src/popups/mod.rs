@@ -38,6 +38,8 @@ pub enum PopupKind {
     Agent { ok: bool, detail: String },
     /// The agent asks whether it may do something, with buttons to answer.
     Ask(Box<crate::agent::ask::Question>),
+    /// A phone asks whether it may send something, with two buttons.
+    Phone(crate::send::panel::Ask),
 }
 
 const ERROR_MS: u64 = 5000;
@@ -47,6 +49,8 @@ const LONG_MS: u64 = 3000;
 const AGENT_MS: u64 = 5000;
 /// After that the question goes on as a line on the closed island.
 const ASK_MS: u64 = 15_000;
+/// After that the question is still in its tab.
+const PHONE_MS: u64 = 30_000;
 /// One that something else came before has at least this much left.
 const ASK_LEAST_MS: u64 = 5000;
 
@@ -60,6 +64,7 @@ impl PopupKind {
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } => LONG_MS,
             PopupKind::Agent { .. } => AGENT_MS,
             PopupKind::Ask(_) => ASK_MS,
+            PopupKind::Phone(_) => PHONE_MS,
             _ => configured,
         }
     }
@@ -71,7 +76,7 @@ impl PopupKind {
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } | PopupKind::Agent { .. } => {
                 SizeClass::Popup
             },
-            PopupKind::Ask(_) => SizeClass::Ask,
+            PopupKind::Ask(_) | PopupKind::Phone(_) => SizeClass::Ask,
         }
     }
 
@@ -82,7 +87,12 @@ impl PopupKind {
 
     /// Waits until it can be seen, when the island is hidden or open.
     pub fn can_wait(&self) -> bool {
-        matches!(self, PopupKind::Reminder { .. } | PopupKind::Ask(_))
+        matches!(self, PopupKind::Reminder { .. }) || self.asks()
+    }
+
+    /// It has buttons, and waits for an answer.
+    pub fn asks(&self) -> bool {
+        matches!(self, PopupKind::Ask(_) | PopupKind::Phone(_))
     }
 
     /// `other` takes its place; two reminders both show.
@@ -104,8 +114,8 @@ impl PopupQueue {
     pub fn push(&mut self, k: PopupKind, now_ms: u64, duration_ms: u64) {
         let dur = k.duration(duration_ms);
         // Nobody waits a quarter of a minute to see the volume.
-        if !matches!(k, PopupKind::Ask(_))
-            && let Some((ask, deadline)) = self.showing.take_if(|(cur, _)| matches!(cur, PopupKind::Ask(_)))
+        if !k.asks()
+            && let Some((ask, deadline)) = self.showing.take_if(|(cur, _)| cur.asks())
         {
             self.waiting.push_front((ask, deadline.saturating_sub(now_ms).max(ASK_LEAST_MS)));
         }
@@ -145,7 +155,7 @@ impl PopupQueue {
     /// Empties it; those that hadn't shown yet and must be seen come back, and
     /// so does a question, which has no answer yet.
     pub fn clear(&mut self) -> Vec<PopupKind> {
-        let ask = self.showing.take().map(|(k, _)| k).filter(|k| matches!(k, PopupKind::Ask(_)));
+        let ask = self.showing.take().map(|(k, _)| k).filter(PopupKind::asks);
         ask.into_iter().chain(self.waiting.drain(..).map(|(k, _)| k).filter(PopupKind::can_wait)).collect()
     }
 
@@ -155,6 +165,17 @@ impl PopupQueue {
             Some((PopupKind::Ask(q), _)) => Some(q),
             _ => None,
         }
+    }
+
+    /// One with buttons shows.
+    pub fn asks(&self) -> bool {
+        self.showing.as_ref().is_some_and(|(k, _)| k.asks())
+    }
+
+    /// Takes away a phone's question; whether it was showing.
+    pub fn drop_phone(&mut self) -> bool {
+        self.waiting.retain(|(k, _)| !matches!(k, PopupKind::Phone(_)));
+        self.showing.take_if(|(k, _)| matches!(k, PopupKind::Phone(_))).is_some()
     }
 
     /// The pointer is on it: it stays until `until` at least.
@@ -239,6 +260,7 @@ pub fn popup_content(k: &PopupKind) -> PopupContent {
         PopupKind::Agent { ok: true, detail } => ('\u{E73E}', "Beres".into(), detail.clone(), None),
         PopupKind::Agent { ok: false, detail } => ('\u{E7BA}', "Berhenti".into(), detail.clone(), None),
         PopupKind::Ask(q) => (crate::agent::ask::GLYPH_COMMAND, q.title(), q.short(), None),
+        PopupKind::Phone(a) => ('\u{E8EA}', a.title(), a.detail(), None),
     };
     let muted = matches!(k, PopupKind::Volume { muted: true, .. });
     PopupContent { glyph, title, detail, level, muted }

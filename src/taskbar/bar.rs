@@ -117,6 +117,8 @@ const GLYPH_WIFI_1: char = '\u{E872}';
 const GLYPH_WIFI_2: char = '\u{E873}';
 const GLYPH_WIFI_3: char = '\u{E874}';
 const GLYPH_WIRED: char = '\u{E839}';
+/// How much of an icon held down is black.
+const PRESSED_ALPHA: u8 = 0x70;
 /// The speaker with no, one, two and three waves.
 const GLYPH_SOUND: [char; 4] = ['\u{E992}', '\u{E993}', '\u{E994}', '\u{E995}'];
 const GLYPH_SOUND_MUTED: char = '\u{E74F}';
@@ -367,6 +369,8 @@ pub struct Bar {
     /// the pointer is (screen px).
     pub big: Option<Big>,
     pub wave: Wave,
+    /// The app button held down.
+    pub pressed: Option<usize>,
     pub pointer: Option<(i32, i32)>,
     /// The wave has just run: the glass is where it left it.
     waved: bool,
@@ -567,6 +571,7 @@ impl Bar {
             hovered: None, moved: false,
             big,
             wave: Wave::default(),
+            pressed: None,
             pointer: None,
             waved: false,
             glass: None,
@@ -664,8 +669,25 @@ impl Bar {
 
     /// The app on button `task` starts: its icon hops.
     pub fn hop(&mut self, task: usize) {
-        let before = self.scene.as_ref().map_or(0, |s| usize::from(s.start) + usize::from(s.search));
-        self.wave.hop(before + task);
+        self.wave.hop(self.before_tasks() + task);
+    }
+
+    /// It hops until told otherwise.
+    pub fn keep_hopping(&mut self, task: usize, on: bool) {
+        self.wave.keep_hopping(self.before_tasks() + task, on);
+    }
+
+    /// The icons of the wave before the first app's.
+    fn before_tasks(&self) -> usize {
+        self.scene.as_ref().map_or(0, |s| usize::from(s.start) + usize::from(s.search))
+    }
+
+    /// Where the icon on button `task` is on the screen (px), not counting a hop;
+    /// None without the dock's own look.
+    pub fn icon_on_screen(&self, task: usize) -> Option<RectI> {
+        let cell = *self.parts.tasks.get(task)?;
+        let r = self.big?.icon_rect(cell, self.side, self.wave.size(self.before_tasks() + task), 0.0);
+        Some(cell_on_screen(self.laid, r, self.monitor.scale))
     }
 
     /// Whether a client point (px) is on the dock or on an icon out of it;
@@ -1070,7 +1092,7 @@ impl Bar {
         let glass = self.glass.unwrap_or(RectF { x: at.x, y: at.y, w: dock.width() as f32, h: dock.height() as f32 });
         let (dx, dy) = self.body_start();
         let body = RectF { x: glass.x / s + dx, y: glass.y / s + dy, w: glass.w / s - 2.0 * dx, h: glass.h / s - 2.0 * dy };
-        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, radius: self.radius_dip(), big: self.big.map(|b| (b, &self.wave)) };
+        let look = Look { theme, side: self.side, lens: self.lens, hair: 1.0 / s, icons: self.icons, radius: self.radius_dip(), big: self.big.map(|b| (b, &self.wave)), pressed: self.pressed };
         let res = draw_on(self.visual.content_surface(), &dev.dwrite, text, theme, s, |p| paint(p, &self.parts, body, scene, &look));
         if let Err(e) = res {
             log::debug(&format!("taskbar draw failed: {e}"));
@@ -1277,6 +1299,8 @@ struct Look<'a> {
     radius: f32,
     /// With the dock's own look: its sizes and the wave.
     big: Option<(Big, &'a Wave)>,
+    /// The app button held down.
+    pressed: Option<usize>,
 }
 
 impl Look<'_> {
@@ -1317,7 +1341,7 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
     }
     for (i, (cell, t)) in parts.tasks.iter().zip(&scene.tasks).enumerate() {
         match (look.big, look.big_icon(*cell, n + i)) {
-            (Some((b, _)), Some(r)) => big_task(p, *cell, r, t, scene.accent, look, b),
+            (Some((b, _)), Some(r)) => big_task(p, *cell, r, t, scene.accent, look, b, look.pressed == Some(i)),
             _ => task(p, *cell, t, scene.accent, look),
         }
     }
@@ -1423,12 +1447,18 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
 
 /// One app with the dock's own look: its icon at `r`, and a dot while it runs,
 /// in the accent colour for the one in front.
-fn big_task(p: &mut Painter, cell: RectF, r: RectF, t: &TaskCell, accent: Rgba, look: &Look, b: Big) {
+#[allow(clippy::too_many_arguments)]
+fn big_task(p: &mut Painter, cell: RectF, r: RectF, t: &TaskCell, accent: Rgba, look: &Look, b: Big, pressed: bool) {
     if t.flashing {
         p.round_rect(r.inset(-3.0), r.w * 0.26, Rgba(accent.0, accent.1, accent.2, FLASH_ALPHA));
     }
     match t.large.as_ref().or(t.icon.as_ref()) {
-        Some(bmp) => p.scaled_image(bmp, r),
+        Some(bmp) => {
+            p.scaled_image(bmp, r);
+            if pressed {
+                p.shade_image(bmp, r, PRESSED_ALPHA);
+            }
+        }
         None => p.icon(GLYPH_APP, r, r.w * 0.7, look.theme.subtext),
     }
     if let Some(n) = &t.badge {
@@ -2011,7 +2041,7 @@ mod tests {
                 desktop: true,
                 desktop_line: true,
             };
-            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, big: None };
+            let look = Look { theme: &theme, side: Side::Bottom, lens, hair: 0.5, icons: 1.0, radius: DOCK_RADIUS, big: None, pressed: None };
             paint(p, &parts, RectF { x: 0.0, y: h - thick, w, h: thick }, &scene, &look);
         });
     }
@@ -2078,7 +2108,7 @@ mod tests {
                     clock: Some(("00:47".into(), "27/12".into())), accent: theme.accent, hover: None, search: true, mic: None, lang: None, start_logo: StartLogo::Accent, start: true,
                     battery: None, net: Some(Net::Wired), net_rates: None, sound: Some(Sound::of(0.5, false)), quick: false, tasks, tray: Vec::new(), chevron: Some(false), desktop: false, desktop_line: false,
                 };
-                let look = Look { theme: &theme, side: Side::Bottom, lens: Lens::default(), hair: 0.5, icons: b.status, radius: b.radius, big: Some((b, &wave)) };
+                let look = Look { theme: &theme, side: Side::Bottom, lens: Lens::default(), hair: 0.5, icons: b.status, radius: b.radius, big: Some((b, &wave)), pressed: hop.map(|_| 3) };
                 paint(p, &parts, body, &scene, &look);
             });
         }

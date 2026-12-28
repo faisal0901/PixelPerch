@@ -92,8 +92,8 @@ pub fn most_added() -> f32 {
 #[derive(Clone, Debug, Default)]
 pub struct Wave {
     icons: Vec<Spring>,
-    /// Since when each hops (s).
-    hops: Vec<Option<f32>>,
+    /// Since when each hops (s), and whether it goes on until it may land.
+    hops: Vec<Option<(f32, bool)>>,
 }
 
 impl Wave {
@@ -130,14 +130,30 @@ impl Wave {
             }
         }
         for h in &mut self.hops {
-            *h = h.map(|t| t + dt / pace).filter(|t| animate && *t < HOPS.1);
+            *h = h.map(|(t, on)| {
+                let t = t + dt / pace;
+                (if on && t >= HOPS.0 { t - HOPS.0 } else { t }, on)
+            });
+            *h = h.filter(|(t, _)| animate && *t < HOPS.1);
         }
     }
 
     pub fn hop(&mut self, i: usize) {
         if let Some(h) = self.hops.get_mut(i) {
-            h.get_or_insert(0.0);
+            h.get_or_insert((0.0, false));
         }
+    }
+
+    /// Whether icon `i`, which hops, does so until told otherwise. Then it
+    /// comes down as from any hop.
+    pub fn keep_hopping(&mut self, i: usize, on: bool) {
+        if let Some(Some(h)) = self.hops.get_mut(i) {
+            h.1 = on;
+        }
+    }
+
+    pub fn land_all(&mut self) {
+        self.hops.iter_mut().flatten().for_each(|h| h.1 = false);
     }
 
     /// How large icon `i` is (1 is its usual size).
@@ -149,8 +165,8 @@ impl Wave {
     pub fn rise(&self, i: usize) -> f32 {
         let arc = |t: f32, len: f32| (std::f32::consts::PI * t / len).sin().max(0.0);
         match self.hops.get(i).copied().flatten() {
-            Some(t) if t < HOPS.0 => HOP * arc(t, HOPS.0),
-            Some(t) => HOP * SMALL_HOP * arc(t - HOPS.0, HOPS.1 - HOPS.0),
+            Some((t, _)) if t < HOPS.0 => HOP * arc(t, HOPS.0),
+            Some((t, _)) => HOP * SMALL_HOP * arc(t - HOPS.0, HOPS.1 - HOPS.0),
             None => 0.0,
         }
     }
@@ -259,6 +275,23 @@ mod tests {
         let tops = path.windows(3).filter(|p| p[1] > p[0] && p[1] >= p[2]).count();
         assert_eq!(tops, 2);
         assert!(w.at_rest() && w.rise(0) == 0.0);
+    }
+
+    #[test]
+    fn it_hops_until_its_app_is_there_and_then_comes_down() {
+        let mut w = Wave::default();
+        w.fit(3);
+        w.hop(1);
+        w.keep_hopping(1, true);
+        let highest = |w: &mut Wave, s: f32| (0..(s * 60.0) as usize).map(|_| { w.step(None, 1.0, true, 1.0 / 60.0); w.rise(1) }).fold(0.0, f32::max);
+        for _ in 0..5 {
+            assert!(highest(&mut w, HOPS.0) > HOP * 0.95, "as high every time");
+        }
+        w.keep_hopping(1, false);
+        highest(&mut w, HOPS.0);
+        assert!(highest(&mut w, HOPS.1) < HOP * 0.5 && w.at_rest());
+        w.keep_hopping(1, true);
+        assert!(w.at_rest(), "one that doesn't hop isn't made to");
     }
 
     #[test]

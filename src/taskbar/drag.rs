@@ -133,6 +133,7 @@ impl Host {
             }
             self.tip.hide();
             self.close_peek();
+            self.press_icon(i, None);
         }
         self.drag_to(i, x, y);
         true

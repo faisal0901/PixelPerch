@@ -771,3 +771,4 @@ The backup couldn't be saved.	बैकअप सहेजा नहीं ज�
 This is no PixelPerch backup, or it is damaged.	यह PixelPerch का बैकअप नहीं है, या यह खराब है।
 The backup couldn't be restored. Nothing was changed.	बैकअप पुनर्स्थापित नहीं हो सका। कुछ भी नहीं बदला गया।
 Game	गेम
+Phone	फ़ोन

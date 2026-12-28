@@ -424,6 +424,7 @@ Paste on click
 Pause notch
 Paused
 Permission wasn't given
+Phone
 Photos
 Pick an area or a window, from any app
 Pin to taskbar
