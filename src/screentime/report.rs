@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::energy::usual;
+use super::recap::{self, KINDS, Recap};
 use super::{Log, MINUTE};
 use crate::calendar::dates::Day;
 use crate::config::ScreenTimeCfg;
@@ -15,11 +16,13 @@ use crate::{kept, log};
 
 /// Files kept: a year.
 const FILES: usize = 366;
+const WEEKS: usize = 53;
+const WEEK: &str = "minggu-";
 const APPS: usize = 15;
 const NAME_W: usize = 30;
 
-const DAYS: [&str; 7] = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
-const MONTHS: [&str; 12] =
+pub const DAYS: [&str; 7] = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
+pub const MONTHS: [&str; 12] =
     ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
 
 /// The settings, for the counting thread too.
@@ -177,9 +180,92 @@ fn file(dir: &Path, day: i64) -> PathBuf {
     dir.join(format!("{:04}-{:02}-{:02}.txt", d.year, d.month, d.day))
 }
 
-/// Our own files in `dir`, the oldest first; anything else there is let be.
-fn ours(dir: &Path) -> Vec<PathBuf> {
-    let is = |n: &str| n.len() == 14 && n.ends_with(".txt") && n[..10].bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+/// "Senin, 21 Desember".
+fn long_date(day: i64) -> String {
+    let d = Day::from_number(day);
+    format!("{}, {} {}", DAYS[d.weekday() as usize], d.day, MONTHS[usize::from(d.month) - 1])
+}
+
+/// How it stands to the week before, in brackets.
+fn against(now: f64, before: Option<f64>) -> String {
+    match before.map(|b| recap::change(now, b)) {
+        Some(Some(c)) if c == "sama" => " (sama seperti minggu sebelumnya)".into(),
+        Some(Some(c)) => format!(" ({c} dari minggu sebelumnya)"),
+        _ => String::new(),
+    }
+}
+
+/// The week in words.
+pub fn week_text(r: &Recap, price: f64) -> String {
+    const BAR: f32 = 24.0;
+    let mut t = String::from("REKAP MINGGUAN\n");
+    let mut line = |a: &str, b: &str| {
+        let _ = writeln!(t, "{}", format!("{a:<22}{b}").trim_end());
+    };
+    let year = Day::from_number(*r.days.end()).year;
+    line(&format!("{} sampai {} {year}", long_date(*r.days.start()), long_date(*r.days.end())), "");
+    line("", "");
+    line("Dipakai", &format!("{}{}", time(r.used), against(r.used as f64, r.before.map(|b| b as f64))));
+    for (k, ms) in KINDS.into_iter().zip(r.kinds) {
+        line(k.title(), &format!("{} ({:.0}%)", time(ms), ms as f64 / r.used.max(1) as f64 * 100.0));
+    }
+    line("", "");
+    match r.best_hours() {
+        Some((a, b, true)) => line("Jam paling produktif", &format!("{a:02}.00 sampai {b:02}.00")),
+        Some((a, b, false)) => line("Paling sering dipakai", &format!("{a:02}.00 sampai {b:02}.00")),
+        None => line("Jam paling produktif", "belum cukup data"),
+    }
+    if let Some(d) = r.best_day() {
+        line("Hari paling produktif", &format!("{} ({} kerja)", DAYS[d], time(r.by_day[d].1)));
+    }
+    line("", "");
+    line("PER HARI", "");
+    let most = r.by_day.iter().map(|d| d.0).max().unwrap_or(0).max(1) as f32;
+    for (d, (all, _)) in r.by_day.iter().enumerate().take((r.days.end() - r.days.start() + 1) as usize) {
+        line(DAYS[d], format!("{:<18}{}", if *all == 0 { "-".into() } else { time(*all) }, "#".repeat((*all as f32 / most * BAR).round() as usize)).trim_end());
+    }
+    line("", "");
+    line("APLIKASI PALING MAKAN WAKTU", "");
+    for (i, a) in r.apps.iter().filter(|a| a.ms >= MINUTE).take(APPS).enumerate() {
+        let was = match a.before {
+            Some(0) => "baru minggu ini".to_string(),
+            Some(b) => recap::change(a.ms as f64, b as f64).unwrap_or_default(),
+            None => String::new(),
+        };
+        line(&format!("{:>2}. {}  {:<18}{:<10}{was}", i + 1, name(&a.name), time(a.ms), a.kind.title()), "");
+    }
+    if let Some(k) = r.kwh {
+        line("", "");
+        line("LISTRIK (perkiraan)", &format!("{}, sekitar {}{}", kwh(k), rupiah(k * price), against(k, r.kwh_before)));
+    }
+    line("", "");
+    line("CATATAN", "");
+    if r.before.is_none() {
+        line("- Belum dibandingkan: minggu sebelumnya belum dicatat penuh.", "");
+    }
+    line("- Kerja, Hiburan, atau Lainnya ditebak dari aplikasinya. Browser masuk Lainnya.", "");
+    line("  Bisa diganti di tab Screen time, Rekap: klik nama aplikasinya.", "");
+    t.replace('\n', "\r\n")
+}
+
+/// Writes the week's file, named after its Monday.
+pub fn write_week(dir: &Path, r: &Recap) -> io::Result<PathBuf> {
+    let d = Day::from_number(*r.days.start());
+    let to = dir.join(format!("{WEEK}{:04}-{:02}-{:02}.txt", d.year, d.month, d.day));
+    std::fs::create_dir_all(dir)?;
+    kept::write_plain(&to, week_text(r, cfg().price).as_bytes())?;
+    let all = ours(dir, WEEK);
+    for old in &all[..all.len().saturating_sub(WEEKS)] {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(to)
+}
+
+/// Our own files in `dir` whose name starts so, the oldest first; anything
+/// else there is let be.
+fn ours(dir: &Path, start: &str) -> Vec<PathBuf> {
+    let is_date = |n: &str| n.len() == 14 && n.ends_with(".txt") && n[..10].bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    let is = |n: &str| n.strip_prefix(start).is_some_and(is_date);
     let mut all: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -197,7 +283,7 @@ pub fn write(dir: &Path, log: &Log, day: i64) -> io::Result<Option<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let to = file(dir, day);
     kept::write_plain(&to, t.as_bytes())?;
-    let all = ours(dir);
+    let all = ours(dir, "");
     for old in &all[..all.len().saturating_sub(FILES)] {
         let _ = std::fs::remove_file(old);
     }
@@ -206,7 +292,7 @@ pub fn write(dir: &Path, log: &Log, day: i64) -> io::Result<Option<PathBuf>> {
 
 /// The bin in the tab: what was counted goes, and so do the files made of it.
 pub fn forget(dir: &Path) {
-    for f in ours(dir) {
+    for f in ours(dir, "").into_iter().chain(ours(dir, WEEK)) {
         if let Err(e) = std::fs::remove_file(f) {
             log::debug(&format!("deleting a report failed: {e}"));
         }
@@ -268,6 +354,37 @@ mod tests {
         }
         assert!(t.lines().all(|l| l.chars().count() <= 90 && l.trim_end() == l), "{t}");
         assert_eq!(text(&l, day + 1, 1444.7, false), None);
+    }
+
+    /// NP_SHOW=1 prints it.
+    #[test]
+    fn a_week_is_told_with_its_best_hours_and_the_one_before() {
+        use recap::tests::{MONDAY, log};
+        let r = Recap::of(&log(), MONDAY, MONDAY + 7, &["racer.exe".into()]);
+        let t = week_text(&r, 1444.7);
+        if std::env::var("NP_SHOW").is_ok() {
+            println!("{t}");
+        }
+        for part in [
+            "Senin, 21 Desember sampai Minggu, 27 Desember 2026",
+            "Dipakai               18 jam 20 menit (turun 4% dari minggu sebelumnya)",
+            "Kerja                 11 jam 15 menit (61%)",
+            "Jam paling produktif  09.00 sampai 11.00",
+            "Hari paling produktif Senin (2 jam 15 menit kerja)",
+            "Minggu                -",
+            " 1. Editor ",
+            "naik 8%",
+            "LISTRIK (perkiraan)",
+        ] {
+            assert!(t.contains(part), "{part:?} is not in\n{t}");
+        }
+        assert!(!t.contains("Belum dibandingkan") && t.lines().all(|l| l.chars().count() <= 90 && l.trim_end() == l), "{t}");
+        let dir = std::env::temp_dir().join(format!("pixelperch-rekap-{}", std::process::id()));
+        assert!(write_week(&dir, &r).unwrap().ends_with("minggu-2026-12-21.txt"));
+        write(&dir, &super::tests::log(), Day { year: 2026, month: 12, day: 27 }.number()).unwrap();
+        assert_eq!((ours(&dir, "").len(), ours(&dir, WEEK).len()), (1, 1));
+        forget(&dir);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

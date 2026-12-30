@@ -60,6 +60,8 @@ pub enum News {
     Ended,
     /// The power plan was switched, or why not.
     Switched(Result<(), String>),
+    /// Programs the user picked as games.
+    Picked(Vec<String>),
     /// The administrator's answer about FPS; true: it was given.
     Asked(bool),
 }

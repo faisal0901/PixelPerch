@@ -7,6 +7,7 @@ pub mod found;
 pub mod fps;
 pub mod guard;
 pub mod heat;
+pub mod list;
 pub mod meter;
 pub mod panel;
 pub mod power;

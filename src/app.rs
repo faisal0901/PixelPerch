@@ -32,7 +32,7 @@ use crate::log;
 use crate::monitors::{self, MonitorInfo};
 
 use crate::music::panel::MusicPanel;
-use crate::panels::{Ctx, Panel, PanelId, panel_order};
+use crate::panels::{Countdown, Ctx, Panel, PanelId, panel_order};
 use crate::popups::sources::{self, AudioWatch, BluetoothWatch, WifiWatch};
 use crate::popups::volume_keys::{self, VolumeKeys};
 use crate::setup::identity::Outcome;
@@ -122,8 +122,6 @@ const BAR_CATCH_DIP: f32 = 30.0;
 /// How near the top edge the pointer makes a hidden island look again (DIP).
 const HIDDEN_RECHECK_BAND_DIP: f32 = 40.0;
 const DAILY_MS: u32 = 30 * 60_000;
-/// The idle island while a timer runs.
-const COUNTDOWN_MS: u32 = 1000;
 /// The idle island's text (DIP), and the gap between time and day.
 const IDLE_TEXT: f32 = 12.5;
 const IDLE_GAP: f32 = 8.0;
@@ -241,6 +239,10 @@ pub struct App {
     asked: Option<u64>,
     /// A phone's question that is waited for.
     phone_asked: Option<u64>,
+    /// The last minute that is being shown, and whether the notch was paused
+    /// before it.
+    off_warned: Option<u64>,
+    off_paused: bool,
     audio: Option<AudioWatch>,
     bluetooth: Option<BluetoothWatch>,
     /// Wi-Fi networks joined and left, while their popup is on (#74).
@@ -405,10 +407,11 @@ fn draw_indicator(p: &mut Painter, ind: &crate::panels::StripIndicator, slot: Re
 
 /// The closed island with nothing going on: the time, the day (or what is
 /// left of a running timer), and a dot for unread notifications.
-fn draw_idle(p: &mut Painter, area: RectF, theme: &crate::config::Theme, date: ClockDate, dot: Option<crate::panels::StripIndicator>, countdown: Option<String>, scale: f32) {
+fn draw_idle(p: &mut Painter, area: RectF, theme: &crate::config::Theme, date: ClockDate, dot: Option<crate::panels::StripIndicator>, countdown: Option<Countdown>, scale: f32) {
     let time = clock::clock_text().0;
     let soft_color = if countdown.is_some() { theme.accent } else { theme.subtext };
-    let day = countdown.unwrap_or_else(|| clock::day_text(date));
+    let sign = countdown.as_ref().and_then(|c| c.glyph);
+    let day = countdown.map_or_else(|| clock::day_text(date), |c| c.text);
     let base_text = IDLE_TEXT * scale;
     let base_gap = IDLE_GAP * scale;
     let base_pad = IDLE_PAD * scale;
@@ -419,16 +422,21 @@ fn draw_idle(p: &mut Painter, area: RectF, theme: &crate::config::Theme, date: C
         None => 0.0,
     };
     let width = |p: &mut Painter, s: &str, st: &TextStyle| p.text_width(s, st).ceil() + 1.0;
-    let (tw, dw) = (width(p, &time, &bold), if day.is_empty() { 0.0 } else { width(p, &day, &soft) });
+    let sign_w = if sign.is_some() { 16.0 * scale } else { 0.0 };
+    let (tw, dw) = (width(p, &time, &bold), if day.is_empty() { 0.0 } else { width(p, &day, &soft) + sign_w });
     // Longer words in some languages: smaller, then without the day (#47).
     let (k, show_day) = idle_fit_scaled(area.w, tw, dw, mark, base_gap, base_pad);
     let (bold, soft) = (TextStyle { size: base_text * k, ..bold }, TextStyle { size: base_text * k, ..soft });
     let tw = width(p, &time, &bold);
-    let (gap, dw) = if show_day { (base_gap * k, width(p, &day, &soft)) } else { (0.0, 0.0) };
+    let sign_w = sign_w * k;
+    let (gap, dw) = if show_day { (base_gap * k, width(p, &day, &soft) + sign_w) } else { (0.0, 0.0) };
     let x = area.x + ((area.w - tw - gap - dw - mark) / 2.0).max(base_pad);
     p.text(&time, RectF { x, y: area.y, w: tw, h: area.h }, &bold);
     if show_day {
-        p.text(&day, RectF { x: x + tw + gap, y: area.y, w: dw, h: area.h }, &soft);
+        if let Some(g) = sign {
+            p.icon(g, RectF { x: x + tw + gap, y: area.y, w: sign_w - 4.0 * k, h: area.h }, 11.0 * scale * k, soft_color);
+        }
+        p.text(&day, RectF { x: x + tw + gap + sign_w, y: area.y, w: dw - sign_w, h: area.h }, &soft);
     }
     if let Some(d) = dot {
         draw_indicator(p, &d, RectF { x: x + tw + gap + dw + 2.0, y: area.y, w: mark - 2.0, h: area.h }, 9.0 * scale, theme.accent);
@@ -468,7 +476,7 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
         PanelId::Notes => Box::new(crate::notes::panel::NotesPanel::new()),
         PanelId::Shelf => Box::new(crate::shelf::panel::ShelfPanel::new()),
         PanelId::Send => Box::new(crate::send::panel::SendPanel::new()),
-        PanelId::ScreenTime => Box::new(crate::screentime::panel::TimePanel::new()),
+        PanelId::ScreenTime => Box::new(crate::screentime::panel::TimePanel::new(tx)),
         PanelId::Widgets => Box::new(crate::widgets::panel::WidgetsPanel::new()),
         PanelId::Wallpapers => Box::new(crate::wallpaper::panel::WallPanel::new()),
         PanelId::Search => Box::new(crate::search::panel::SearchPanel::new()),
@@ -476,7 +484,7 @@ fn make_panel(id: PanelId, tx: &EventSender) -> Box<dyn Panel> {
         PanelId::TaskMgr => Box::new(crate::taskmgr::panel::TaskPanel::new()),
         PanelId::Clipboard => Box::new(crate::clipboard::panel::ClipPanel::new()),
         PanelId::Notifications => Box::new(crate::notifications::panel::NotifPanel::new(tx)),
-        PanelId::Controls => Box::new(crate::controls::panel::ControlsPanel::new()),
+        PanelId::Controls => Box::new(crate::controls::panel::ControlsPanel::new(tx)),
     }
 }
 
@@ -487,6 +495,7 @@ fn tab_on_open(popup: Option<&PopupKind>, ids: &[PanelId], active: usize) -> usi
         Some(PopupKind::Notification { .. }) => ids.iter().position(|i| *i == PanelId::Notifications).unwrap_or(active),
         Some(PopupKind::Agent { .. } | PopupKind::Ask(_)) => ids.iter().position(|i| *i == PanelId::Ai).unwrap_or(active),
         Some(PopupKind::Phone(_)) => ids.iter().position(|i| *i == PanelId::Send).unwrap_or(active),
+        Some(PopupKind::Off(_)) => ids.iter().position(|i| *i == PanelId::Controls).unwrap_or(active),
         _ => active,
     }
 }
@@ -606,6 +615,8 @@ impl App {
             popups: PopupQueue::default(),
             asked: None,
             phone_asked: None,
+            off_warned: None,
+            off_paused: false,
             waiting: Vec::new(),
             audio: None,
             bluetooth: None,
@@ -970,6 +981,50 @@ impl App {
         }
     }
 
+    /// The PC's last minute begins, or was called off. It is shown whatever is on
+    /// the screen: over a film too, and also when the notch is paused.
+    fn sync_off(&mut self) {
+        let now = self.panels.iter().find_map(|p| p.warning());
+        let id = now.as_ref().map(|w| w.id);
+        if self.off_warned == id {
+            // Its seconds go on.
+            if id.is_some() && matches!(self.popups.current(Self::now_ms()), Some(PopupKind::Off(_))) && self.size == SizeClass::Ask {
+                self.redraw();
+            }
+            return;
+        }
+        self.off_warned = id;
+        self.waiting.retain(|k| !matches!(k, PopupKind::Off(_)));
+        let showed = self.popups.drop_off();
+        match now {
+            Some(w) => {
+                if self.paused {
+                    self.off_paused = true;
+                    self.set_paused(false);
+                }
+                self.on_foreground();
+                if self.size == SizeClass::Expanded {
+                    // In its own tab it stands on the page.
+                    if self.panels[self.active].id() == PanelId::Controls {
+                        return;
+                    }
+                    self.collapse();
+                }
+                self.push_popup(PopupKind::Off(w));
+            }
+            None => {
+                if showed {
+                    self.dwell.block_until_leave();
+                    self.show_current_popup();
+                }
+                if std::mem::take(&mut self.off_paused) {
+                    self.set_paused(true);
+                }
+                self.on_foreground();
+            }
+        }
+    }
+
     /// A click on the question's card: one of its buttons, or into the chat.
     fn answer_popup(&mut self, x: f32, y: f32) {
         use crate::agent::ask::Say;
@@ -982,6 +1037,14 @@ impl App {
                 p.on_action(a, &mut ctx);
             }
             return self.sync_phone();
+        }
+        if matches!(self.popups.current(Self::now_ms()), Some(PopupKind::Off(_))) {
+            let Some(a @ Action::Ctl(crate::controls::panel::CtlAction::Off(_))) = &action else { return self.open_from_closed() };
+            for p in self.panels.iter_mut().filter(|p| p.id() == PanelId::Controls) {
+                let mut ctx = Ctx { cfg: &self.cfg.current, tx: &self.tx, hwnd: self.tx.hwnd(), dev: &self.dev };
+                p.on_action(a, &mut ctx);
+            }
+            return self.sync_off();
         }
         let opens = !matches!(action, Some(Action::Agent(AgentAction::Answer(_, Say::Once | Say::No))));
         if let (Some(a), Some(i)) = (&action, self.panels.iter().position(|p| p.id() == PanelId::Ai)) {
@@ -1359,7 +1422,9 @@ impl App {
                     let countdown = panels.iter().find_map(|p| p.countdown());
                     if side != IslandSide::Top {
                         // The time, or what is left of a timer: minutes over seconds.
-                        let time = countdown.clone().unwrap_or_else(|| clock::clock_text().0);
+                        // Words don't fit there.
+                        let countdown = countdown.filter(|c| c.glyph.is_none());
+                        let time = countdown.as_ref().map_or_else(|| clock::clock_text().0, |c| c.text.clone());
                         return stand::draw_clock(p, full, &time, countdown.is_some(), dot, clock_scale);
                     }
                     draw_idle(p, full, &theme, date, dot, countdown, clock_scale);
@@ -1382,6 +1447,11 @@ impl App {
                     Some(PopupKind::Phone(a)) => {
                         p.keep_shapes();
                         crate::send::panel::draw_popup(p, full, a, &mut hits);
+                        shapes = p.take_shapes();
+                    }
+                    Some(PopupKind::Off(w)) => {
+                        p.keep_shapes();
+                        crate::off::page::draw_popup(p, full, w, &mut hits);
                         shapes = p.take_shapes();
                     }
                     Some(k) => popup::draw(p, full, k),
@@ -1582,8 +1652,8 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd()), TIMER_TICK);
             }
             if self.shows_clock() {
-                let counting = self.panels.iter().any(|p| p.countdown().is_some());
-                SetTimer(Some(self.hwnd()), TIMER_IDLE, if counting { COUNTDOWN_MS } else { clock::delay_now() }, None);
+                let stays = self.panels.iter().find_map(|p| p.countdown()).map_or(u32::MAX, |c| c.stays);
+                SetTimer(Some(self.hwnd()), TIMER_IDLE, stays.min(clock::delay_now()), None);
             } else {
                 let _ = KillTimer(Some(self.hwnd()), TIMER_IDLE);
             }
@@ -1701,6 +1771,7 @@ impl App {
         }
         self.sync_question();
         self.sync_phone();
+        self.sync_off();
     }
 
     fn open_from_closed(&mut self) {
@@ -1747,6 +1818,7 @@ impl App {
         }
         self.sync_question();
         self.sync_phone();
+        self.sync_off();
         if self.panels[self.active].id() == PanelId::Ai {
             // Seen in the chat and left for later: the line stays, the card doesn't come again.
             self.waiting.retain(|k| !matches!(k, PopupKind::Ask(_)));
@@ -2123,6 +2195,8 @@ impl App {
                 self.on_tool(&n);
                 self.route_to_panels(&AppEvent::Tool(n));
             }
+            AppEvent::WeekRecap(w) => self.route_to_panels(&AppEvent::WeekRecap(w)),
+            AppEvent::Off(n) => self.route_to_panels(&AppEvent::Off(n)),
             AppEvent::Send(n) => {
                 self.on_send(&n);
                 self.route_to_panels(&AppEvent::Send(n));
@@ -2418,6 +2492,9 @@ impl App {
     fn compute_presence(&self) -> Presence {
         let cfg = &self.cfg.current.island;
         let screen = self.monitor.rect;
+        if self.off_warned.is_some() {
+            return Presence::Normal;
+        }
         let (fullscreen, maximized) = foreground::screen_state(&foreground::app_windows(screen), screen);
         if self.in_game {
             return crate::presence::presence_in_game(fullscreen);
@@ -3956,6 +4033,133 @@ mod tests {
         assert!(until(10_000, &|| app().panels[ai(app())].live().is_none()), "it goes on without an end");
         wait(900);
         take("6-end");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// The PC's last minute on the screen, held up by a Claude that is really at
+    /// work (when one is), put off, shown over a paused notch, and run to its end.
+    /// In a test `off::act` does nothing.
+    #[test]
+    #[ignore = "opens an island for two minutes and takes pictures of it"]
+    fn live_last_minute() {
+        use crate::controls::panel::CtlAction;
+        use crate::off::page::OffAction;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW};
+        let mut cfg = std::env::var("NP_CONFIG").ok().map(|f| config::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).unwrap_or_default();
+        cfg.taskbar.enabled = false;
+        cfg.preview.enabled = false;
+        cfg.general.updates = false;
+        cfg.general.show_tray_icon = false;
+        cfg.game.auto = false;
+        cfg.panels = vec!["controls".into(), "todo".into()];
+        cfg.island.dodge = Dodge::Off;
+        cfg.popups = crate::config::PopupsCfg {
+            volume: false, mic: false, caps_lock: false, brightness: false, bluetooth: false, bluetooth_gone: false, notifications: false, wifi: false, duration_ms: 1500,
+        };
+        (cfg.screenshots.key, cfg.search.key, cfg.island.key, cfg.game.key, cfg.game.cool_key) = Default::default();
+        let kept = config::data_dir().join("jadwal.json");
+        let _ = std::fs::remove_file(&kept);
+        let _queue = crate::ui_thread().unwrap();
+        let hwnd = overlay::create().unwrap();
+        let (tx, rx) = EventSender::new(hwnd);
+        overlay::attach(hwnd, Box::new(App::new(cfg, tx, rx, HANDLE::default()).unwrap()));
+        let app = || unsafe { &mut *(windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut App) };
+        let until = |most: u64, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(most);
+            while std::time::Instant::now() < end {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        };
+        let wait = |ms| { let _ = until(ms, &|| false); };
+        // Only the middle of the island: nothing of what is behind it.
+        let take = |name: &str| {
+            let r = app().target_rect;
+            let at = RectI { left: r.left + 16, top: r.top, right: r.right - 16, bottom: r.bottom - 4 };
+            if let Some(dir) = std::env::var_os("NP_SHOTS") {
+                let shot = tools::capture::grab(at).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("last-{name}-{}x{}.raw", at.width(), at.height())), shot.px).unwrap();
+            }
+        };
+        let act = |a: OffAction| {
+            app().active = 0;
+            app().with_active(|p, ctx| { p.on_action(&Action::Ctl(CtlAction::Off(a)), ctx); });
+            app().sync_off();
+            app().redraw();
+        };
+        let press = |a: OffAction| {
+            // On a locked screen Windows moves nothing, and never says that it is done.
+            if !until(3000, &|| !app().shrinking) {
+                println!("nothing moves: is the screen locked?");
+                app().shrinking = false;
+            }
+            let hit = app().hits.iter().find(|h| h.action == Action::Ctl(CtlAction::Off(a))).unwrap_or_else(|| panic!("no {a:?}: {:?}", app().hits)).rect;
+            let (region, s) = (island_region(app().target_rect, app().window_rect), app().monitor.scale);
+            let (x, y) = (region.left + ((hit.x + hit.w / 2.0) * s) as i32, region.top + ((hit.y + hit.h / 2.0) * s) as i32);
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                unsafe { SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(LPARAM(((y << 16) | (x & 0xFFFF)) as isize))) };
+            }
+        };
+        let says = || app().panels[0].countdown().map(|c| c.text).unwrap_or_default();
+        wait(1200);
+        let front = unsafe { GetForegroundWindow() };
+        let busy = !crate::agent::history::at_work().is_empty();
+        act(OffAction::Minutes(1));
+        act(OffAction::Start);
+        println!("Claude at work here: {busy}");
+        if busy {
+            assert!(until(5000, &|| says() == "ditunda"), "{}", says());
+            wait(700);
+            take("1-held");
+        }
+        // As if it were done: a folder without notes.
+        let none = std::env::temp_dir().join("np-no-claude");
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &none) };
+        assert!(until(20_000, &|| app().size == SizeClass::Ask), "no warning came: {:?} {}", app().size, says());
+        wait(900);
+        take("2-warns");
+        let first = app().hits.len();
+        wait(2100);
+        take("3-goes-on");
+        assert_eq!((first, app().hits.len()), (2, 2));
+        assert!(unsafe { GetForegroundWindow() } == front, "it took the keyboard");
+        press(OffAction::Later);
+        assert!(until(2000, &|| app().size == SizeClass::Idle), "{:?}", app().size);
+        wait(900);
+        take("4-later");
+        assert_eq!(says(), "16 mnt");
+        // With the notch paused, and the tab of another panel open before that.
+        act(OffAction::Cancel);
+        assert_eq!(says(), "");
+        app().set_paused(true);
+        act(OffAction::Start);
+        assert!(until(5000, &|| app().size == SizeClass::Ask && !app().paused));
+        wait(600);
+        press(OffAction::Cancel);
+        assert!(app().paused && app().off_warned.is_none());
+        app().set_paused(false);
+        wait(600);
+        app().active = 1;
+        app().expand();
+        app().held_until = Some(u64::MAX);
+        wait(900);
+        app().panels[0].on_action(&Action::Ctl(CtlAction::Off(OffAction::Start)), &mut Ctx { cfg: &app().cfg.current, tx: &app().tx, hwnd, dev: &app().dev });
+        assert!(until(5000, &|| app().size == SizeClass::Ask), "open on another tab: {:?}", app().size);
+        assert!(std::fs::read_to_string(&kept).unwrap().contains("\"due\""));
+        // To the end: the plan is gone from the file, and so is the warning.
+        assert!(until(65_000, &|| app().off_warned.is_none()), "it never ended");
+        assert!(!std::fs::read_to_string(&kept).unwrap().contains("\"due\""));
+        assert!(until(3000, &|| app().size == SizeClass::Idle), "{:?}", app().size);
+        let _ = std::fs::remove_file(&kept);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }

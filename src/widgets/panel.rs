@@ -15,7 +15,7 @@ use crate::events::AppEvent;
 use crate::i18n::{tr, trf};
 use crate::layout::RectF;
 use crate::log;
-use crate::panels::{Ctx, Panel, PanelId};
+use crate::panels::{Countdown, Ctx, Panel, PanelId};
 use crate::popups::PopupKind;
 use crate::settings::edit::{save_key, toml_string};
 use crate::ui::field::Field;
@@ -525,8 +525,8 @@ impl Panel for WidgetsPanel {
         std::mem::take(&mut self.popups)
     }
 
-    fn countdown(&self) -> Option<String> {
-        matches!(self.timer.state, State::Running { .. }).then(|| left_text(self.timer.left(now_ms()).unwrap_or(0)))
+    fn countdown(&self) -> Option<Countdown> {
+        matches!(self.timer.state, State::Running { .. }).then(|| Countdown { text: left_text(self.timer.left(now_ms()).unwrap_or(0)), glyph: None, stays: 1000 })
     }
 }
 

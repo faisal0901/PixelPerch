@@ -10,6 +10,7 @@ use windows::Foundation::Numerics::Vector2;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_SHIFT};
 
 use super::files::{self, Attached, Bag, Source};
+use super::history::Talk;
 use super::agy::Model;
 use super::ask::{Allowed, Answer, Asked, GLYPH_COMMAND, Question, Say};
 use super::markdown;
@@ -37,8 +38,10 @@ use crate::ui::painter::{Align, Painter, TextStyle};
 use crate::ui::textbox::TextBox;
 
 mod ask_card;
+mod talks_page;
 mod team_pages;
 use ask_card::Stage;
+use talks_page::GLYPH_TALKS;
 use team_pages::Work;
 
 /// How free the agent is.
@@ -74,9 +77,9 @@ const REPLY_LINES: f32 = 3.0;
 const TEXT: f32 = 15.0;
 /// Files that go along, with the room below them.
 const TRAY_H: f32 = TILE_H + 9.0;
-/// In a reply's box: a button before the words and two after them.
+/// In a reply's box: a button before the words and three after them.
 const BEFORE: f32 = 6.0 + TOOL + 6.0;
-const AFTER: f32 = 8.0 + 2.0 * TOOL + 4.0 + 6.0;
+const AFTER: f32 = 8.0 + 3.0 * TOOL + 4.0 + 6.0;
 /// What finished steps come down to, and the head of the one under way.
 const HEAD_H: f32 = 22.0;
 const CARD_H: f32 = 32.0;
@@ -170,6 +173,9 @@ pub enum AgentAction {
     May(bool),
     UseTeam,
     Back,
+    /// All conversations, and one of them to go on with.
+    Talks,
+    Talk(String),
     /// Beside the rows of what is open.
     Nothing,
     /// Sends these words, for a test that has no keyboard.
@@ -184,6 +190,7 @@ enum Page {
     Task,
     Team,
     Member(usize),
+    Talks,
 }
 
 /// Kept in `data\agent.json`.
@@ -328,6 +335,16 @@ pub struct AgentPanel {
     drawn_at: Option<u64>,
     dt: Option<f32>,
     session: Option<String>,
+    /// It is known that what is said next goes into a copy.
+    copy: bool,
+    /// Every conversation on this PC, once they were looked for; what is typed
+    /// to find one, and where; the one being read; whether another had to wait
+    /// for the agent.
+    talks: Option<Vec<Talk>>,
+    find: Field,
+    find_at: RectF,
+    opening: Option<String>,
+    held: bool,
     scroll: f32,
     most: f32,
     /// Stay at the end as more comes.
@@ -460,6 +477,7 @@ impl AgentPanel {
     /// Nothing of the conversation is left.
     fn wipe(&mut self) {
         self.session = None;
+        self.copy = false;
         self.rows.clear();
         self.works.clear();
         self.steps.clear();
@@ -670,8 +688,13 @@ impl AgentPanel {
     fn told(&mut self, update: &Update) -> bool {
         match update {
             Update::Session(id) => {
-                self.session = Some(id.clone());
-                false
+                let was = self.session.replace(id.clone());
+                // Another program has it open by now, and this is a copy.
+                let new = was.is_some_and(|w| w != *id) && !std::mem::take(&mut self.copy);
+                if new {
+                    self.add(Item::Note("Percakapannya lagi kebuka di tempat lain, jadi ini lanjut di salinannya.".into(), false));
+                }
+                new
             }
             Update::Done { text, failed } => {
                 let text = if text.is_empty() { "Selesai tanpa jawaban." } else { text };
@@ -893,7 +916,11 @@ impl AgentPanel {
             _ if self.stands => TOOL,
             _ => p.text_width(mode.name, &TextStyle { size: 12.5, weight: 600, ..TextStyle::default() }).ceil() + 43.0,
         };
-        let room = b.w - 2.0 * (TOOL + 8.0) - 6.0 - mode_w;
+        // Its word too, where nothing else needs the room.
+        let old = "Percakapan";
+        let old_st = TextStyle { size: 12.5, weight: 600, color: faint(theme.text, 0xE0), ..TextStyle::default() };
+        let old_w = if self.stands || mode_w > 0.0 { TOOL } else { p.text_width(old, &old_st).ceil() + 45.0 };
+        let room = b.w - 2.0 * (TOOL + 8.0) - 10.0 - mode_w - old_w;
         if self.stands && mode_w > 0.0 {
             faces.clear();
         }
@@ -934,6 +961,13 @@ impl AgentPanel {
             hits.push(hit(pill, AgentAction::Mode));
         }
         let send = RectF { x: b.x + b.w - TOOL - 8.0, ..low };
+        let past = RectF { x: send.x - old_w - 4.0, w: old_w, ..low };
+        p.light_as(past, TOOL / 2.0);
+        p.icon(GLYPH_TALKS, RectF { x: past.x + if old_w > TOOL { 10.0 } else { 8.0 }, w: 16.0, ..past }, 14.0, faint(theme.text, 0xD0));
+        if old_w > TOOL {
+            p.text(old, RectF { x: past.x + 33.0, w: old_w - 44.0, ..past }, &old_st);
+        }
+        hits.push(hit(past, AgentAction::Talks));
         self.draw_send(p, send, hits);
     }
 
@@ -1395,6 +1429,7 @@ impl AgentPanel {
         p.light_as(new, TOOL / 2.0);
         draw_compose(p, new);
         hits.push(hit(new, AgentAction::New));
+        quiet(p, RectF { x: new.x - TOOL, ..low }, GLYPH_TALKS, AgentAction::Talks, hits);
         self.draw_send(p, send, hits);
     }
 
@@ -1468,7 +1503,7 @@ impl Panel for AgentPanel {
         PanelId::Ai
     }
 
-    fn on_open(&mut self, _ctx: &mut Ctx) {
+    fn on_open(&mut self, ctx: &mut Ctx) {
         if self.file.is_none() {
             self.load(data_dir().join("agent.json"));
             // Of conversations from before the app was last closed.
@@ -1479,12 +1514,16 @@ impl Panel for AgentPanel {
         if !self.asks.is_empty() && self.page != Page::Task {
             self.go(Page::Task);
         }
+        if self.page == Page::Talks {
+            self.look_for_talks(ctx.tx);
+        }
     }
 
     /// The agent goes on working: it is stopped by hand, or with the app.
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.text.keys.release();
         self.why.release();
+        self.find.release();
         self.keep_member();
         self.pop = None;
     }
@@ -1506,6 +1545,7 @@ impl Panel for AgentPanel {
             Page::Task => self.draw_chat(p, area, hits),
             Page::Team => self.draw_team(p, area, hits),
             Page::Member(i) => self.draw_member(p, area, i, hits),
+            Page::Talks => self.draw_talks(p, area, hits),
         }
         self.draw_pop(p, area, hits);
     }
@@ -1565,9 +1605,13 @@ impl Panel for AgentPanel {
                     self.keep_member();
                     self.go(Page::Team);
                 } else {
+                    self.find.release();
+                    self.opening = None;
                     self.go(self.before);
                 }
             }
+            AgentAction::Talks => self.go_talks(ctx.tx),
+            AgentAction::Talk(id) => self.pick_talk(id, ctx.tx),
             AgentAction::Attach => {
                 self.pop = None;
                 run::choose(false, ctx.tx.clone());
@@ -1655,6 +1699,11 @@ impl Panel for AgentPanel {
                         self.offered(models, left.as_deref());
                         self.pop == Some(Pop::Model)
                     }
+                    News::Talks(all) => {
+                        self.talks = Some(all.clone());
+                        self.page == Page::Talks
+                    }
+                    News::Talk(o) => self.show_talk(o),
                     news => self.hear(news),
                 };
                 self.send_waiting(ctx.tx) || changed
@@ -1681,6 +1730,20 @@ impl Panel for AgentPanel {
                 CTRL_V => drop(watch::read_text(ctx.hwnd).map(|t| self.name.paste(&t))),
                 c => self.name.type_char(c),
             }
+            return true;
+        }
+        if self.find.active() {
+            match c {
+                '\u{1b}' if self.find.text.is_empty() => self.find.release(),
+                '\r' => {
+                    if let Some(id) = self.first_talk() {
+                        self.pick_talk(&id, ctx.tx);
+                    }
+                }
+                CTRL_V => drop(watch::read_text(ctx.hwnd).map(|t| self.find.paste(&t))),
+                c => self.find.type_char(c),
+            }
+            self.scroll = 0.0;
             return true;
         }
         if self.job.keys.active() {
@@ -1756,6 +1819,13 @@ impl Panel for AgentPanel {
             }
             return name || job;
         }
+        if self.page == Page::Talks {
+            let on = self.find_at.contains(x, y);
+            if on && !self.find.active() {
+                self.find.focus(ctx.hwnd);
+            }
+            return on;
+        }
         if self.page == Page::Task && !self.asks.is_empty() {
             let on = self.stage == Stage::Why && self.why_at.contains(x, y);
             if on && !self.why.active() {
@@ -1789,11 +1859,11 @@ impl Panel for AgentPanel {
     /// Not while it works and nothing is being written: then the island may
     /// close, and shows the steps there.
     fn holds_open(&self) -> bool {
-        self.name.has_keyboard() || self.why.has_keyboard() || self.job.keys.has_keyboard() || self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
+        self.name.has_keyboard() || self.find.has_keyboard() || self.why.has_keyboard() || self.job.keys.has_keyboard() || self.text.keys.has_keyboard() && !(self.page == Page::Task && self.busy && self.text.text().is_empty())
     }
 
     fn smooth_wheel(&self) -> bool {
-        matches!(self.page, Page::Task | Page::Team) && self.pop.is_none()
+        matches!(self.page, Page::Task | Page::Team | Page::Talks) && self.pop.is_none()
     }
 
     fn set_scroll(&mut self, v: f32) {
@@ -1864,6 +1934,7 @@ impl Panel for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::history::{self, Opened, Past};
     use crate::ui::painter::shot;
 
     const AREA: RectF = RectF { x: 0.0, y: 0.0, w: 528.0, h: 198.0 };
@@ -1943,6 +2014,86 @@ mod tests {
         assert!(hits(&mut long).contains(&AgentAction::Detach(1)));
         long.files.clear();
         assert!(hits(&mut long).contains(&AgentAction::Stop) && long.most > 0.0);
+    }
+
+    /// The page with the conversations, after `from`.
+    fn talks(mut from: AgentPanel) -> AgentPanel {
+        from.go(Page::Talks);
+        from.talks = Some(history::tests::some(crate::clipboard::panel::now_unix_ms() as i64));
+        from
+    }
+
+    fn opened(a: &mut AgentPanel, n: usize, there: bool) -> bool {
+        let talk = a.talks.as_ref().unwrap()[n].clone();
+        let step = |id: &str| Past::Step(Step { id: id.into(), kind: Kind::Read, verb: "Baca".into(), what: "src/form.tsx".into(), meta: String::new(), diff: stream::Diff::default(), state: State::Running });
+        let past = vec![Past::You("Tombol kirimnya nggak bisa diklik di HP".into()), step("a"), Past::Outcome(Update::Outcome { id: "a".into(), state: State::Done, meta: "88 baris".into(), diff: None }), step("b"), Past::Said("**Ketemu.** Tombolnya ketutup sama footer. Mau gw benerin?".into())];
+        a.opening = Some(talk.id.clone());
+        a.show_talk(&Opened { talk, past, there })
+    }
+
+    #[test]
+    fn every_conversation_can_be_found_and_opened() {
+        let mut a = talks(AgentPanel::new());
+        let all = |a: &mut AgentPanel| hits(a).into_iter().filter(|h| matches!(h, AgentAction::Talk(_))).count();
+        assert!(hits(&mut a).contains(&AgentAction::Back) && all(&mut a) == 5);
+        a.find = Field::typed("terminal");
+        assert_eq!((all(&mut a), a.first_talk()), (1, Some("0a1b2c3d-0000-4000-8000-000000000003".into())));
+        a.find = Field::typed("nggak ada");
+        assert_eq!((all(&mut a), a.first_talk()), (0, None));
+        // Before they were found, and when there are none.
+        for none in [None, Some(Vec::new())] {
+            a.talks = none;
+            assert_eq!(all(&mut a), 0);
+        }
+        // The way there is on both pages.
+        assert!(hits(&mut AgentPanel::new()).contains(&AgentAction::Talks));
+        assert!(hits(&mut after(3)).contains(&AgentAction::Talks));
+    }
+
+    #[test]
+    fn a_conversation_from_elsewhere_goes_on_here() {
+        let mut a = talks(AgentPanel::new());
+        (a.kept.engine, a.kept.model) = (Engine::Agy, "gemini-4-hydrogen-low".into());
+        assert!(opened(&mut a, 2, true));
+        assert_eq!((a.page, a.busy, a.copy), (Page::Task, false, false));
+        assert_eq!(a.session.as_deref(), Some("0a1b2c3d-0000-4000-8000-000000000003"));
+        assert_eq!((a.kept.engine, a.kept.folders[0].to_str()), (Engine::Claude, Some(r"D:\Projects\toko-online")));
+        assert!(a.steps.iter().all(|s| s.state == State::Done));
+        let all = items(&a);
+        assert!(matches!(&all[..], [Item::You(_), Item::Steps(s), Item::Said(_), Item::Note(n, false)] if s.len() == 2 && n == "Lanjutan dari Terminal, 3 jam lalu."), "{all:?}");
+        assert!(hits(&mut a).contains(&AgentAction::Send));
+        // Its id stays, and nothing has to be said about that.
+        assert!(!a.told(&Update::Session("0a1b2c3d-0000-4000-8000-000000000003".into())));
+        // Somebody opened it meanwhile.
+        assert!(a.told(&Update::Session("neu".into())));
+        assert!(matches!(items(&a).last(), Some(Item::Note(n, false)) if n.contains("salinan")));
+    }
+
+    #[test]
+    fn one_that_is_open_elsewhere_goes_on_as_a_copy() {
+        let mut a = talks(AgentPanel::new());
+        a.kept.use_folder(r"D:\Projects\lain".into());
+        assert!(opened(&mut a, 1, false));
+        assert!(a.copy);
+        assert!(matches!(items(&a).last(), Some(Item::Note(n, false)) if n.contains("Masih kebuka di VS Code") && n.contains("kerjanya di lain")));
+        assert_eq!(a.kept.folders.len(), 1);
+        // It was said already.
+        assert!(!a.told(&Update::Session("neu".into())) && !a.copy);
+    }
+
+    #[test]
+    fn an_agent_at_work_is_not_stopped_for_another_conversation() {
+        let mut a = talks(after(3));
+        assert!(a.busy);
+        let (tx, _rx) = EventSender::new(Default::default());
+        a.pick_talk("0a1b2c3d-0000-4000-8000-000000000003", &tx);
+        assert!(a.held && a.opening.is_none());
+        assert!(!opened(&mut a, 2, true) && a.page == Page::Talks);
+        assert!(hits(&mut a).contains(&AgentAction::Back));
+        // Its own is just where it was.
+        a.session = Some("0a1b2c3d-0000-4000-8000-000000000001".into());
+        a.pick_talk("0a1b2c3d-0000-4000-8000-000000000001", &tx);
+        assert_eq!((a.page, a.busy), (Page::Task, true));
     }
 
     #[test]
@@ -2206,7 +2357,7 @@ mod tests {
         let (area, mut hits) = (RectF { w: 484.0, ..AREA }, Vec::new());
         shot::take("agent-narrow", 484, 198, |p| a.draw(p, area, &mut hits));
         let row: Vec<RectF> = hits.iter().filter(|h| h.action != Action::Agent(AgentAction::Open(Pop::Folder))).map(|h| h.rect).collect();
-        assert_eq!((hits.len(), row.len()), (5, 4), "{hits:?}");
+        assert_eq!((hits.len(), row.len()), (6, 5), "{hits:?}");
         assert!(row.windows(2).all(|two| two[0].x + two[0].w <= two[1].x), "{row:?}");
         assert!(hits.iter().all(|h| h.rect.x >= 0.0 && h.rect.x + h.rect.w <= 484.0), "{hits:?}");
     }
@@ -2402,7 +2553,18 @@ mod tests {
             let mut a = a;
             shot::tab_as(&format!("agent-n-{name}"), PanelId::Ai, |p, area, hits| a.draw(p, area, hits));
         }
-        for (name, mut a) in [("a-empty", page("")), ("b-filed", filed), ("c-menu", menu), ("d-work", work), ("e-done", done), ("f-focus", focus), ("g-model", model), ("ga-claude", claude), ("ta-lead", lead), ("tb-team", team), ("tc-member", member), ("td-working", working()), ("h-folder", folder), ("i-tall", tall), ("j-words", words), ("k-queue", queue), ("l-open", open), ("m-code", code)] {
+        let mut find = talks(page(""));
+        find.find = Field::typed("toko");
+        let held = {
+            let mut a = talks(after(3));
+            a.held = true;
+            a
+        };
+        let mut from = talks(page(""));
+        opened(&mut from, 2, true);
+        let mut copy = talks(page(""));
+        opened(&mut copy, 0, true);
+        for (name, mut a) in [("ua-talks", talks(page(""))), ("ub-find", find), ("uc-held", held), ("ud-from", from), ("ue-copy", copy), ("a-empty", page("")), ("b-filed", filed), ("c-menu", menu), ("d-work", work), ("e-done", done), ("f-focus", focus), ("g-model", model), ("ga-claude", claude), ("ta-lead", lead), ("tb-team", team), ("tc-member", member), ("td-working", working()), ("h-folder", folder), ("i-tall", tall), ("j-words", words), ("k-queue", queue), ("l-open", open), ("m-code", code)] {
             shot::tab_as(&format!("agent-{name}"), PanelId::Ai, |p, area, hits| {
                 let sent = a.rows.iter_mut().filter_map(|r| if let Item::You(m) = &mut r.item { Some(&mut m.files) } else { None });
                 for c in sent.chain([&mut a.files]).flatten().filter(|c| c.name == "layar.png") {

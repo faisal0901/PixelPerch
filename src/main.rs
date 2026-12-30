@@ -14,6 +14,7 @@ mod clipboard;
 mod controls;
 mod notes;
 mod notifications;
+mod off;
 mod config;
 mod events;
 mod game;

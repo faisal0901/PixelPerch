@@ -63,6 +63,11 @@ fn known_to_windows() -> Vec<String> {
     out
 }
 
+/// The programs of games by name, in small letters.
+pub fn known_names() -> Vec<String> {
+    known_to_windows().iter().map(|k| name_of(k)).chain(ALWAYS.map(String::from)).filter(|n| !NEVER.contains(&n.as_str())).collect()
+}
+
 /// The program whose window is in front.
 pub fn pid_in_front() -> u32 {
     let mut pid = 0;
@@ -77,7 +82,7 @@ pub fn game(pid: u32, named: &[String]) -> Option<Game> {
 }
 
 /// Every program with a window that shows (minimised ones do too).
-fn with_windows() -> Vec<u32> {
+pub fn with_windows() -> Vec<u32> {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         // SAFETY: lp is the Vec passed below, alive for the call.
         let pids = unsafe { &mut *(lp.0 as *mut Vec<u32>) };

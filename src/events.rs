@@ -105,6 +105,8 @@ pub enum AppEvent {
     Run(crate::window::tray::TrayCommand),
     /// The dock's battery was clicked: open the notch's Quick Controls.
     OpenControls,
+    /// A week is over: its recap in one line.
+    WeekRecap(String),
     /// Found by the Search tab's background threads.
     Search(crate::search::News),
     /// A file was loaded for the preview.
@@ -118,6 +120,8 @@ pub enum AppEvent {
     Send(crate::send::News),
     /// For the Game tab.
     Game(crate::game::meter::News),
+    /// For the plan to turn the PC off.
+    Off(crate::off::News),
     /// Take a screenshot once the island is out of the way: of the whole
     /// screen, or of what is picked.
     Screenshot { whole: bool },

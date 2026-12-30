@@ -175,6 +175,21 @@ When the processor (92°, in a laptop 97°) or the graphics card (87°, in a lap
 island glows orange and says what helps: for the processor Ctrl+Alt+L goes to Low, for
 the graphics card lower the game's graphics or limit its FPS.
 
+**Daftar game** in the tab lists the games it knows, and there you add one that runs, or pick
+its .exe.
+
+**Agent: every conversation** (this fork's own): **Percakapan** in the Agent tab lists all
+conversations with Claude Code on this PC, from VS Code, the terminal, Claude's desktop app
+and the tab itself. Click one to go on with it there. While it is still open in another
+program, you go on in a copy, and the original stays as it is.
+
+**Jadwal mati** (this fork's own): the power button at the foot of Quick Controls turns the PC
+off, or lets it sleep or hibernate, after 30 minutes to 3 hours, at a time (once or every day),
+or once Claude has finished its work, also in VS Code or a terminal. What is left stands beside
+the clock. The last minute is always shown, with **Tunda 15 menit** and **Batalin**, and it
+waits while Claude works or you play. Nothing is forced: an app with something unsaved holds
+it up, and then the PC stays on.
+
 **Popups**: volume, brightness, microphone, Caps Lock, Bluetooth devices,
 reminders and new notifications show in the island for a moment. A Wi-Fi
 network joined or left, and a Bluetooth device going away, can too: both are
@@ -393,8 +408,9 @@ the Store has a folder of its own, which **Settings, Data & about** opens.
 | Reminders, until a week after their time | `reminders.json` |
 | The links of the calendars you follow, always encrypted (their events are not kept) | `calendars.json` |
 | Where the files on the shelf are, not the files themselves | `shelf.json` |
-| How long each app was in front and in the background, and the PC's electricity, for at most 14 days | `screentime.json` |
+| How long each app was in front and in the background, and the PC's electricity, for at most 21 days | `screentime.json` |
 | The days' reports, for a year | `laporan` |
+| When the PC is to be turned off | `jadwal.json` |
 | The code of the Phone tab and the phones let in, only with "Ingat HP ini", always encrypted | `hp.dat` |
 
 Copies from password managers are encrypted, so only your Windows account can
@@ -417,6 +433,11 @@ processor and the graphics card are measured, the rest is an estimate, and the s
 isn't in it. A laptop on battery is measured whole, and its screen counts. The price is PLN's for 1300 and 2200 VA; another goes into `config.toml`:
 `price = 1352` under `[screentime]`, and `report = false` stops the files. The bin
 deletes them too.
+
+**The week's recap** (this fork's own): **Rekap** in the Screen time tab shows your most
+productive hours, the apps that took most of your time, and what changed since the week
+before. Each app counts as work, fun or other; click it to change that. On Monday the island
+tells you about last week once.
 
 **The Phone tab** (this fork's own): files, pictures and text between a phone and the
 PC, like AirDrop, for Android and iPhone and without an app on the phone. Scan the code

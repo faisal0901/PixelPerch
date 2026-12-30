@@ -5,12 +5,14 @@ use std::ops::RangeInclusive;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use super::recap::{Kind, Recap, monday};
 use super::watch::Counter;
 use super::{DAYS, Log, MINUTE, Used, report, time_text, week};
 use crate::calendar::dates::{Day, distance};
 use crate::clipboard::panel::{clear_confirmed, tick_ms};
 use crate::config::{Rgba, data_dir};
-use crate::events::AppEvent;
+use crate::events::{AppEvent, EventSender};
+use crate::popups::PopupKind;
 use crate::layout::RectF;
 use crate::panels::{Ctx, Panel, PanelId};
 use crate::render::image::exe_icon;
@@ -48,8 +50,12 @@ pub enum TimeAction {
     Week,
     /// Forget everything; only the second click does it.
     Clear,
-    /// Open the day's report as a text file.
+    /// Open the day's report, or the week's, as a text file.
     Report,
+    /// The recap of this week, or of the last.
+    Recap(bool),
+    /// What an app is for.
+    Kind(String, Kind),
 }
 
 /// What is looked at.
@@ -59,6 +65,8 @@ enum Shown {
     Today,
     Day(i64),
     Week,
+    /// The recap; true: of the last week.
+    Recap(bool),
 }
 
 pub struct TimePanel {
@@ -69,6 +77,9 @@ pub struct TimePanel {
     icons: HashMap<String, Option<ID2D1Bitmap1>>,
     scroll: f32,
     clear_armed: Option<u64>,
+    /// The programs of games, read when the recap is opened.
+    games: Vec<String>,
+    popup: Option<PopupKind>,
 }
 
 fn faint(c: Rgba, a: u8) -> Rgba {
@@ -77,12 +88,17 @@ fn faint(c: Rgba, a: u8) -> Rgba {
 
 impl TimePanel {
     /// It is counted from the start, whether the tab is opened or not.
-    pub fn new() -> Self {
-        TimePanel { counter: Some(Counter::start(data_dir().join("screentime.json"), data_dir().join("laporan"))), ..Self::bare() }
+    pub fn new(tx: &EventSender) -> Self {
+        TimePanel { counter: Some(Counter::start(data_dir().join("screentime.json"), data_dir().join("laporan"), Some(tx.clone()))), ..Self::bare() }
     }
 
     fn bare() -> Self {
-        TimePanel { counter: None, log: Log::default(), shown: Shown::Today, icons: HashMap::new(), scroll: 0.0, clear_armed: None }
+        TimePanel { counter: None, log: Log::default(), shown: Shown::Today, icons: HashMap::new(), scroll: 0.0, clear_armed: None, games: Vec::new(), popup: None }
+    }
+
+    fn recap(&self, last: bool) -> Recap {
+        let today = Day::today().number();
+        Recap::of(&self.log, monday(today) - if last { 7 } else { 0 }, today, &self.games)
     }
 
     /// The days looked at.
@@ -90,7 +106,7 @@ impl TimePanel {
         match self.shown {
             Shown::Today => today..=today,
             Shown::Day(d) => d..=d,
-            Shown::Week => week(today),
+            Shown::Week | Shown::Recap(_) => week(today),
         }
     }
 
@@ -138,17 +154,24 @@ impl TimePanel {
         hits.push(HitRegion { rect: bin, action: Action::Time(TimeAction::Clear), drag: false });
     }
 
-    fn draw_total(&self, p: &mut Painter, r: RectF, today: i64) {
+    fn draw_total(&self, p: &mut Painter, r: RectF, today: i64, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
         let total = self.log.total(self.days(today));
         p.text(&time_text(total), RectF { h: 34.0, ..r }, &TextStyle { size: 25.0, weight: 600, color: theme.text, ..TextStyle::default() });
         let about = match self.shown {
-            Shown::Week => trf("{} a day", &[&time_text(total / self.log.used_days(week(today)).max(1) as u64)]),
+            Shown::Week | Shown::Recap(_) => trf("{} a day", &[&time_text(total / self.log.used_days(week(today)).max(1) as u64)]),
             Shown::Today => Day::from_number(today).text("dddd d MMMM"),
             Shown::Day(d) => format!("{}, {}", Day::from_number(d).text("dddd"), distance(Day::from_number(d), Day::from_number(today)).to_lowercase()),
         };
         let st = TextStyle { size: 12.0, color: theme.subtext, ..TextStyle::default() };
-        p.text(&about, RectF { y: r.y + 33.0, h: 18.0, ..r }, &st);
+        // Beside the date: the way to the recap.
+        let word = TextStyle { size: 11.5, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
+        let w = p.text_width("Rekap", &word).ceil() + 20.0;
+        let chip = RectF { x: r.x + r.w - w, y: r.y + 31.0, w, h: 21.0 };
+        p.round_rect(chip, chip.h / 2.0, faint(theme.text, 0x26));
+        p.text("Rekap", chip, &word);
+        hits.push(HitRegion { rect: chip, action: Action::Time(TimeAction::Recap(first_shown(&self.log, today))), drag: false });
+        p.text(&about, RectF { y: r.y + 33.0, h: 18.0, w: r.w - w - 6.0, ..r }, &st);
         if let Some(kwh) = self.log.kwh(self.days(today)) {
             let words = format!("\u{B1}{}, {}", report::kwh(kwh), report::rupiah(kwh * report::cfg().price));
             p.text(&words, RectF { y: r.y + 33.0 + ENERGY_H, h: 18.0, ..r }, &st);
@@ -219,6 +242,13 @@ impl TimePanel {
     }
 }
 
+/// On Monday there is little to say about this week, so the last one is shown
+/// first, if there is one.
+fn first_shown(log: &Log, today: i64) -> bool {
+    let this = monday(today);
+    today == this && log.used_days(this - 7..=this - 1) > 0
+}
+
 impl Panel for TimePanel {
     fn id(&self) -> PanelId {
         PanelId::ScreenTime
@@ -240,10 +270,13 @@ impl Panel for TimePanel {
             self.log = c.log();
         }
         self.clear_armed = self.clear_armed.filter(|t| clear_confirmed(Some(*t), tick_ms()));
+        if let Shown::Recap(last) = self.shown {
+            return super::recap_view::draw(p, area, &self.recap(last), last, hits);
+        }
         let stands = crate::layout::stands(area);
         let left = if stands { RectF { h: (area.h * 0.44).min(236.0), ..area } } else { RectF { w: LEFT_W, ..area } };
         self.draw_head(p, left, today, hits);
-        self.draw_total(p, RectF { x: left.x + 2.0, y: left.y + PILL_H + 8.0, w: left.w - 2.0, ..left }, today);
+        self.draw_total(p, RectF { x: left.x + 2.0, y: left.y + PILL_H + 8.0, w: left.w - 2.0, ..left }, today, hits);
         // The days' bars stay where they are, whichever day is looked at.
         let energy = if self.log.kwh(week(today)).is_some() { ENERGY_H } else { 0.0 };
         let top = PILL_H + 8.0 + 58.0 + energy;
@@ -260,6 +293,12 @@ impl Panel for TimePanel {
 
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
         let Action::Time(a) = a else { return false };
+        if let (TimeAction::Report, Shown::Recap(last)) = (a, self.shown) {
+            if let Some(file) = self.counter.as_ref().and_then(|c| c.week(&self.recap(last))) {
+                crate::controls::system::open(&file.to_string_lossy());
+            }
+            return false;
+        }
         if *a == TimeAction::Report {
             let today = Day::today().number();
             let day = if let Shown::Day(d) = self.shown { d } else { today };
@@ -276,6 +315,11 @@ impl Panel for TimePanel {
             TimeAction::Day(d) => self.shown = Shown::Day(*d),
             TimeAction::Clear if !clear_confirmed(self.clear_armed, tick_ms()) => self.clear_armed = Some(tick_ms()),
             TimeAction::Report => {}
+            TimeAction::Recap(last) => {
+                self.games = crate::game::found::known_names();
+                self.shown = Shown::Recap(*last);
+            }
+            TimeAction::Kind(name, kind) => self.counter.iter().for_each(|c| c.set_kind(name, *kind)),
             TimeAction::Clear => {
                 self.clear_armed = None;
                 self.counter.iter().for_each(Counter::clear);
@@ -285,8 +329,15 @@ impl Panel for TimePanel {
         true
     }
 
-    fn on_event(&mut self, _e: &AppEvent, _ctx: &mut Ctx) -> bool {
+    fn on_event(&mut self, e: &AppEvent, _ctx: &mut Ctx) -> bool {
+        if let AppEvent::WeekRecap(words) = e {
+            self.popup = Some(PopupKind::Note { glyph: GLYPH_TIME, title: "Rekap minggu lalu udah jadi".into(), detail: words.clone() });
+        }
         false
+    }
+
+    fn take_popups(&mut self) -> Vec<PopupKind> {
+        self.popup.take().into_iter().collect()
     }
 
     fn on_shutdown(&mut self) {
@@ -298,7 +349,7 @@ impl Panel for TimePanel {
     }
 
     fn smooth_wheel(&self) -> bool {
-        true
+        !matches!(self.shown, Shown::Recap(_))
     }
 
     fn set_scroll(&mut self, v: f32) {
@@ -325,6 +376,44 @@ mod tests {
         assert_eq!(t.days(100), 97..=97);
         t.shown = Shown::Week;
         assert_eq!(t.days(100), 94..=100);
+    }
+
+    /// The recap, at the top and (NP_SIDE) at a side, also with long names and
+    /// without anything to hold against.
+    #[test]
+    #[ignore = "pictures to look at"]
+    fn picture_recap() {
+        use crate::screentime::recap::tests::{MONDAY, log};
+        let mut l = log();
+        l.add_at(MONDAY, 21, &App { name: "Space Racer: Anniversary Edition Remastered".into(), exe: "x.exe".into() }, 3 * 3_600_000);
+        l.add_at(MONDAY + 1, 14, &App { name: "Music".into(), exe: "spotify.exe".into() }, 1_900_000);
+        l.set_kind("Browser", Kind::Work);
+        for (name, r) in [("recap", Recap::of(&l, MONDAY, MONDAY + 7, &["racer.exe".into()])), ("recap-first", Recap::of(&l, MONDAY - 7, MONDAY, &[])), ("recap-none", Recap::of(&Log::default(), MONDAY, MONDAY, &[]))] {
+            shot::tab_as(name, PanelId::ScreenTime, |p, area, hits| super::super::recap_view::draw(p, area, &r, true, hits));
+        }
+    }
+
+    #[test]
+    fn the_recap_fits_and_its_apps_can_be_clicked() {
+        use crate::screentime::recap::tests::{MONDAY, log};
+        let dev = shot::device();
+        let r = Recap::of(&log(), MONDAY, MONDAY + 7, &[]);
+        for (w, h) in [(496u32, 260u32), (536, 260), (300, 560), (300, 520)] {
+            let mut hits = Vec::new();
+            let area = RectF { x: 16.0, y: 46.0, w: w as f32 - 32.0, h: h as f32 - 62.0 };
+            shot::drawn(&dev, (w, h), 1.0, (0, 0), DANGER, |p| super::super::recap_view::draw(p, area, &r, false, &mut hits));
+            for x in &hits {
+                assert!(x.rect.x >= area.x - 0.1 && x.rect.x + x.rect.w <= area.x + area.w + 0.1 && x.rect.y + x.rect.h <= area.y + area.h + 0.1, "{w}x{h}: {x:?}");
+            }
+            assert!(hits.iter().any(|x| x.action == Action::Time(TimeAction::Kind("Editor".into(), Kind::Fun))), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn on_monday_the_last_week_comes_first() {
+        use crate::screentime::recap::tests::{MONDAY, log};
+        assert!(first_shown(&log(), MONDAY) && !first_shown(&log(), MONDAY + 1));
+        assert!(!first_shown(&Log::default(), MONDAY), "there is none");
     }
 
     fn filled(p: &mut Painter) -> TimePanel {

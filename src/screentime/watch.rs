@@ -12,7 +12,10 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetT
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId};
 
+use super::recap::{self, Kind, Recap};
 use super::{App, Log, report};
+use crate::events::{AppEvent, EventSender};
+use crate::game::found::known_names;
 use crate::calendar::dates::Day;
 use crate::game::{afterburner, watts};
 use crate::taskbar::winwatch::{class_of, process_of};
@@ -86,13 +89,38 @@ fn tell(s: &State, reports: &Path, day: i64) {
     }
 }
 
+/// Once a week, about the one that has ended.
+fn tell_week(s: &mut State, reports: &Path, today: i64, tx: &EventSender) {
+    let last = recap::monday(today) - 7;
+    if s.log.told >= last {
+        return;
+    }
+    s.log.told = last;
+    s.dirty = true;
+    if !report::cfg().report {
+        return;
+    }
+    let r = Recap::of(&s.log, last, today, &known_names());
+    if !r.worth_telling() {
+        return;
+    }
+    if let Err(e) = report::write_week(reports, &r) {
+        log::debug(&format!("writing the week's recap failed: {e}"));
+    }
+    tx.send(AppEvent::WeekRecap(match r.best_hours() {
+        Some((a, b, true)) => format!("{}, paling produktif jam {a:02}.00 - {b:02}.00", recap::short(r.used)),
+        _ => format!("Dipakai {}", recap::short(r.used)),
+    }));
+}
+
 impl Counter {
-    pub fn start(file: PathBuf, reports: PathBuf) -> Counter {
+    /// `tx`: who hears on Monday that there is a recap.
+    pub fn start(file: PathBuf, reports: PathBuf, tx: Option<EventSender>) -> Counter {
         let mut log: Log = kept::load(&file);
         log.forget(Day::today().number());
         let state = Arc::new(Mutex::new(State { log, saved_at: unsafe { GetTickCount64() }, ..State::default() }));
         let (shared, to, tells) = (state.clone(), file.clone(), reports.clone());
-        net::spawn("screen-time", move || run(&shared, &to, &tells));
+        net::spawn("screen-time", move || run(&shared, &to, &tells, tx));
         Counter { state, file, reports }
     }
 
@@ -109,13 +137,26 @@ impl Counter {
         report::write(&self.reports, &s.log, day).inspect_err(|e| log::debug(&format!("the report failed: {e}"))).ok()?
     }
 
+    /// The week's recap as a file, to be opened.
+    pub fn week(&self, r: &Recap) -> Option<PathBuf> {
+        report::write_week(&self.reports, r).inspect_err(|e| log::debug(&format!("the recap failed: {e}"))).ok()
+    }
+
+    pub fn set_kind(&self, name: &str, kind: Kind) {
+        let mut s = locked(&self.state);
+        s.log.set_kind(name, kind);
+        s.dirty = true;
+        save(&mut s, &self.file);
+    }
+
     pub fn log(&self) -> Log {
         locked(&self.state).log.clone()
     }
 
     pub fn clear(&self) {
         let mut s = locked(&self.state);
-        s.log = Log::default();
+        // Forgotten is forgotten: nothing of it is told on Monday.
+        s.log = Log { told: recap::monday(Day::today().number()) - 7, ..Log::default() };
         s.dirty = true;
         save(&mut s, &self.file);
         report::forget(&self.reports);
@@ -169,7 +210,7 @@ impl Sensors {
     }
 }
 
-fn run(state: &Mutex<State>, file: &Path, reports: &Path) {
+fn run(state: &Mutex<State>, file: &Path, reports: &Path, tx: Option<EventSender>) {
     let mut finder = Finder::default();
     let sensors = Sensors::open();
     let mut last = unsafe { GetTickCount64() };
@@ -212,8 +253,12 @@ fn run(state: &Mutex<State>, file: &Path, reports: &Path) {
             }
         }
         if let Some(app) = app {
-            s.log.add(today, &app, ms);
+            s.log.add_at(today, usize::from(minute() / 60), &app, ms);
             s.dirty = true;
+        }
+        // Somebody is there to hear it, not the lock screen on Monday morning.
+        if here && let Some(tx) = &tx {
+            tell_week(&mut s, reports, today, tx);
         }
         if now - s.saved_at >= SAVE_MS {
             save(&mut s, file);
@@ -362,7 +407,7 @@ mod tests {
     fn what_was_counted_is_kept_when_it_is_switched_off() {
         let file = kept::test_file("screentime");
         let reports = file.with_extension("laporan");
-        let c = Counter::start(file.clone(), reports.clone());
+        let c = Counter::start(file.clone(), reports.clone(), None);
         let today = Day::today().number();
         {
             let mut s = locked(&c.state);
@@ -374,14 +419,14 @@ mod tests {
         assert!(locked(&state).off);
         let files = || std::fs::read_dir(&reports).map_or(0, |d| d.count());
         assert_eq!(files(), 1, "the day's report");
-        let c = Counter::start(file.clone(), reports.clone());
+        let c = Counter::start(file.clone(), reports.clone(), None);
         assert_eq!(c.log().total(today..=today), 90_000);
         assert!(c.report(today).is_some_and(|f| f.exists()) && c.report(today - 1).is_none());
         c.clear();
         drop(c);
         assert_eq!(files(), 0, "the bin takes them along");
         std::fs::remove_dir(&reports).unwrap();
-        assert_eq!(kept::load::<Log>(&file), Log::default());
+        assert_eq!(kept::load::<Log>(&file), Log { told: recap::monday(today) - 7, ..Log::default() });
         std::fs::remove_file(file).unwrap();
     }
 

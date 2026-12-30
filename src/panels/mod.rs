@@ -167,6 +167,16 @@ pub struct StripIndicator {
     pub badge: Option<String>,
 }
 
+/// What is left until something happens, for the closed island.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Countdown {
+    pub text: String,
+    /// Stands before it when it isn't a plain timer.
+    pub glyph: Option<char>,
+    /// So long it stays true (ms).
+    pub stays: u32,
+}
+
 /// One tab of the expanded island. Bool returns mean "needs redraw".
 pub trait Panel {
     fn id(&self) -> PanelId;
@@ -241,8 +251,12 @@ pub trait Panel {
     fn phone(&self) -> Option<crate::send::panel::Ask> {
         None
     }
+    /// The PC goes off in a minute.
+    fn warning(&self) -> Option<crate::off::page::Warning> {
+        None
+    }
     /// A countdown to show on the closed island while nothing plays.
-    fn countdown(&self) -> Option<String> {
+    fn countdown(&self) -> Option<Countdown> {
         None
     }
     /// The numbers for the closed island while game mode is on.

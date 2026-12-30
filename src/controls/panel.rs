@@ -11,10 +11,12 @@ use super::project::{self, ProjectMode};
 use super::service::{ControlAction, ControlsState, DetailKind, Service};
 use super::system::KEYS_CAST;
 use crate::i18n::{tr, trf};
-use crate::config::{Rgba, Theme};
-use crate::events::AppEvent;
+use crate::config::{Rgba, Theme, data_dir};
+use crate::events::{AppEvent, EventSender};
 use crate::layout::RectF;
-use crate::panels::{Ctx, Panel, PanelId};
+use crate::off::page::{GLYPH_POWER, Off, OffAction, Warning};
+use crate::panels::{Countdown, Ctx, Panel, PanelId};
+use crate::popups::PopupKind;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{Align, Painter, TextStyle};
 
@@ -75,6 +77,8 @@ pub enum CtlAction {
     AccessRow(AccessItem),
     ProjectRow(ProjectMode),
     CastRow,
+    /// The plan to turn the PC off.
+    Off(OffAction),
 }
 
 /// What sits at the right end of a page row.
@@ -507,11 +511,19 @@ pub struct ControlsPanel {
     detail_scroll: f32,
     /// A network or device being connected (cleared by the next state).
     pending: Option<String>,
+    /// When the PC is to go off, also while the tab is closed.
+    off: Off,
 }
 
 impl ControlsPanel {
-    pub fn new() -> Self {
+    pub fn new(tx: &EventSender) -> Self {
+        ControlsPanel { off: Off::load(data_dir().join("jadwal.json"), tx.clone()), ..Self::bare() }
+    }
+
+    /// Without a plan.
+    fn bare() -> Self {
         ControlsPanel {
+            off: Off::idle(),
             service: None,
             state: None,
             dragging: None,
@@ -739,6 +751,9 @@ impl ControlsPanel {
         let gear = RectF { x: r.x + r.w - 26.0, w: 26.0, ..r };
         p.icon(GLYPH_GEAR, gear, 13.0, theme.subtext);
         hits.push(HitRegion { rect: gear, action: Action::Ctl(CtlAction::Settings), drag: false });
+        if st.error.is_none() {
+            self.off.draw_button(p, gear.x - 2.0, r, gear.x - 2.0 - x, hits);
+        }
     }
 
     fn open_detail(&mut self, kind: DetailKind) -> bool {
@@ -1138,6 +1153,10 @@ impl Panel for ControlsPanel {
         if self.service.is_none() {
             self.service = Some(Service::start(ctx.tx.clone()));
         }
+        self.off.set_games(&ctx.cfg.game.games);
+        if self.off.warning().is_some() {
+            self.off.show(true);
+        }
     }
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
@@ -1151,9 +1170,15 @@ impl Panel for ControlsPanel {
         self.apps_scroll = 0.0;
         self.detail = None;
         self.pending = None;
+        if self.off.open {
+            self.off.show(false);
+        }
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
+        if self.off.open {
+            return self.off.draw(p, area, hits);
+        }
         let Some(st) = self.state.clone() else {
             let t = TextStyle { size: 12.5, color: p.theme.subtext, align: Align::Center, ..TextStyle::default() };
             return p.text(tr("Loading controls…"), area, &t);
@@ -1187,9 +1212,13 @@ impl Panel for ControlsPanel {
         self.draw_tiles(p, right, &st, hits);
     }
 
-    fn on_action(&mut self, a: &Action, _ctx: &mut Ctx) -> bool {
+    fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
         let Action::Ctl(a) = a else { return false };
         match a {
+            CtlAction::Off(a) => {
+                self.off.set_games(&ctx.cfg.game.games);
+                self.off.act(*a)
+            }
             CtlAction::Slider(_) => false,
             CtlAction::Slide(s, f, done) => self.slide(*s, *f, *done),
             CtlAction::ShowOutputs => {
@@ -1272,7 +1301,7 @@ impl Panel for ControlsPanel {
     }
 
     fn smooth_wheel(&self) -> bool {
-        true
+        !self.off.open
     }
 
     fn set_scroll(&mut self, offset: f32) {
@@ -1289,6 +1318,9 @@ impl Panel for ControlsPanel {
 
     fn on_wheel(&mut self, delta: i32) -> bool {
         let step = delta as f32 / 120.0 * WHEEL_STEP;
+        if self.off.open {
+            return false;
+        }
         if self.detail.is_some() {
             self.detail_scroll = (self.detail_scroll - step).max(0.0);
             return true;
@@ -1309,8 +1341,17 @@ impl Panel for ControlsPanel {
         changed
     }
 
-    fn on_event(&mut self, e: &AppEvent, _ctx: &mut Ctx) -> bool {
+    fn on_event(&mut self, e: &AppEvent, ctx: &mut Ctx) -> bool {
         match e {
+            AppEvent::Off(n) => {
+                self.off.set_games(&ctx.cfg.game.games);
+                let changed = self.off.hear(n);
+                // Seen here, when the tab is on show.
+                if self.service.is_some() && !self.off.open && self.off.warning().is_some() {
+                    self.off.show(true);
+                }
+                changed
+            }
             AppEvent::Controls(s) => {
                 if self.service.as_ref().is_some_and(|v| v.is_old(s)) {
                     return false;
@@ -1340,6 +1381,17 @@ impl Panel for ControlsPanel {
             }
             _ => false,
         }
+    }
+    fn take_popups(&mut self) -> Vec<PopupKind> {
+        self.off.take_popups()
+    }
+
+    fn warning(&self) -> Option<Warning> {
+        self.off.warning()
+    }
+
+    fn countdown(&self) -> Option<Countdown> {
+        self.off.short().map(|(text, stays)| Countdown { text, glyph: Some(GLYPH_POWER), stays })
     }
 }
 
@@ -1558,7 +1610,7 @@ mod tests {
     #[test]
     #[ignore = "a picture for the README"]
     fn picture_controls() {
-        let mut c = ControlsPanel::new();
+        let mut c = ControlsPanel::bare();
         c.state = Some(ControlsState {
             volume: Some((0.62, false)),
             brightness: Some(0.8),
@@ -1578,7 +1630,7 @@ mod tests {
     /// A desktop PC on a cable: no radios, battery, microphone or brightness.
     #[test]
     fn a_pc_without_any_of_it_shows_grey_tiles_that_do_nothing() {
-        let mut c = ControlsPanel::new();
+        let mut c = ControlsPanel::bare();
         c.state = Some(ControlsState { volume: Some((0.4, false)), ..ControlsState::default() });
         let mut hits = Vec::new();
         crate::ui::painter::shot::take("controls-bare", 528, 202, |p| c.draw(p, RectF { x: 0.0, y: 0.0, w: 528.0, h: 202.0 }, &mut hits));
@@ -1615,7 +1667,7 @@ mod tests {
     #[test]
     fn the_screen_chip_shows_only_with_two_screens_and_switches_them() {
         use crate::controls::display::Screen;
-        let mut c = ControlsPanel::new();
+        let mut c = ControlsPanel::bare();
         let mut hits = Vec::new();
         let area = RectF { x: 0.0, y: 0.0, w: 528.0, h: 202.0 };
         let switch = |hits: &Vec<HitRegion>| hits.iter().any(|h| matches!(&h.action, Action::Ctl(CtlAction::SwitchScreen)));
@@ -1639,7 +1691,7 @@ mod tests {
     #[test]
     fn five_outputs_fit_at_once_and_more_scroll_into_reach() {
         let out = |i| crate::controls::audio::Output { id: format!("id-{i}"), name: format!("Device {i}"), default: i == 6 };
-        let mut c = ControlsPanel::new();
+        let mut c = ControlsPanel::bare();
         c.state = Some(ControlsState { outputs: (0..7).map(out).collect(), ..state() });
         c.outputs_open = true;
         let area = RectF { x: 0.0, y: 0.0, w: 528.0, h: 202.0 };
@@ -1673,7 +1725,7 @@ mod tests {
             muted,
             active: false,
         };
-        let mut c = ControlsPanel::new();
+        let mut c = ControlsPanel::bare();
         c.state = Some(ControlsState { apps: vec![app("a.exe", "Alpha", false), app("b.exe", "Beta", true)], ..state() });
         c.apps_open = true;
         let area = RectF { x: 0.0, y: 0.0, w: crate::layout::OPEN_WIDTH_MIN, h: 202.0 };

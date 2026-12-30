@@ -4,6 +4,8 @@
 
 pub mod energy;
 pub mod panel;
+pub mod recap;
+mod recap_view;
 pub mod report;
 pub mod watch;
 
@@ -12,10 +14,12 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 use crate::i18n::{tr, trf};
+use recap::Kind;
 
 /// Days shown, with today; and kept.
 pub const DAYS: i64 = 7;
-const KEPT: usize = 14;
+/// This week, the last, and the one that is held against.
+const KEPT: usize = 21;
 const MINUTE: u64 = 60_000;
 
 /// An app in front.
@@ -47,6 +51,12 @@ pub struct Log {
     exes: BTreeMap<String, String>,
     /// Per day: how long the PC was awake, and its electricity.
     energy: BTreeMap<i64, energy::Energy>,
+    /// Per day and app: seconds in front in each hour of the day.
+    hours: BTreeMap<i64, BTreeMap<String, [u16; 24]>>,
+    /// What the user says an app is for.
+    kinds: BTreeMap<String, Kind>,
+    /// The Monday of the last week that was told of by itself.
+    pub told: i64,
 }
 
 impl Log {
@@ -67,6 +77,38 @@ impl Log {
             self.exes.insert(app.name.clone(), app.exe.clone());
         }
         self.forget(day);
+    }
+
+    /// The same, and in which hour of the day.
+    pub fn add_at(&mut self, day: i64, hour: usize, app: &App, ms: u64) {
+        self.add(day, app, ms);
+        let hours = self.hours.entry(day).or_default().entry(app.name.clone()).or_default();
+        if let Some(h) = hours.get_mut(hour) {
+            *h = h.saturating_add(((ms + 500) / 1000) as u16);
+        }
+    }
+
+    /// Milliseconds of an app in each hour of a day.
+    pub fn hours(&self, day: i64, name: &str) -> [u64; 24] {
+        self.hours.get(&day).and_then(|a| a.get(name)).map_or([0; 24], |h| h.map(|s| u64::from(s) * 1000))
+    }
+
+    pub fn front(&self, day: i64, name: &str) -> u64 {
+        self.days.get(&day).and_then(|a| a.get(name)).copied().unwrap_or(0)
+    }
+
+    /// Since when it is counted, as far as is kept.
+    pub fn first_day(&self) -> Option<i64> {
+        self.days.keys().next().copied()
+    }
+
+    /// What an app is for: as the user says, else as its program lets guess.
+    pub fn kind(&self, name: &str, games: &[String]) -> Kind {
+        self.kinds.get(name).copied().unwrap_or_else(|| recap::guessed(self.exe(name).unwrap_or_default(), games))
+    }
+
+    pub fn set_kind(&mut self, name: &str, kind: Kind) {
+        self.kinds.insert(name.into(), kind);
     }
 
     pub fn add_behind(&mut self, day: i64, name: &str, ms: u64) {
@@ -95,6 +137,7 @@ impl Log {
         cut(&mut self.days, today);
         cut(&mut self.behind, today);
         cut(&mut self.energy, today);
+        cut(&mut self.hours, today);
         let days = &self.days;
         self.exes.retain(|name, _| days.values().any(|apps| apps.contains_key(name)));
     }
@@ -206,7 +249,7 @@ mod tests {
         l.add(9000, &app("a"), 5);
         assert_eq!(l.total(week(106)), 35);
         // And those days are the first to go.
-        (107..113).for_each(|d| l.add(d, &app("a"), 5));
+        (107..100 + KEPT as i64 - 1).for_each(|d| l.add(d, &app("a"), 5));
         assert!(!l.days.contains_key(&9000) && l.days.contains_key(&100));
     }
 

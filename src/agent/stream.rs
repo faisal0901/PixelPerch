@@ -156,7 +156,7 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-fn outcome(result: &Value, more: &Value) -> Update {
+pub(super) fn outcome(result: &Value, more: &Value) -> Update {
     let failed = result["is_error"].as_bool().unwrap_or(false);
     let text = text_of(&result["content"]);
     let mut diff = Diff::default();

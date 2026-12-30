@@ -11,6 +11,7 @@ use windows::core::GUID;
 use super::found::Game;
 use super::guard::{self, Guard, Verdict};
 use super::heat::{self, Watch};
+use super::list::{self, Entry};
 use super::fps::{self, Access};
 use super::meter::{Meter, News, Reading};
 use super::power::{self, MODES, Mode};
@@ -40,6 +41,13 @@ pub enum GameAction {
     Cool,
     /// Asks the administrator, so that FPS can be counted.
     AllowFps,
+    /// The page with the games, and back.
+    List,
+    /// A program is a game from now on, or no longer.
+    Add(String),
+    Forget(String),
+    /// Pick one in Windows' dialog.
+    PickGame,
 }
 
 /// There are two modes: one for games, and one for everything else.
@@ -92,6 +100,8 @@ struct Kept {
     before: Option<String>,
     /// The mode it was last used with.
     mode: Option<String>,
+    /// Games it was said of once that nothing can be seen over them.
+    told: Vec<String>,
 }
 
 fn file() -> PathBuf {
@@ -129,6 +139,13 @@ pub struct GamePanel {
     /// How the last game went, and whether it was told yet.
     last: Option<Verdict>,
     untold: bool,
+    /// See `Kept`; and whether it is to be said now.
+    told: Vec<String>,
+    covered: bool,
+    /// `[game] games`, as last read, and the page with them while it is open.
+    games: Vec<String>,
+    list: Option<Vec<Entry>>,
+    scroll: f32,
 }
 
 /// What games start with until the user picks. A laptop's maker has modes of its
@@ -175,6 +192,11 @@ impl GamePanel {
             leave: Vec::new(),
             last: None,
             untold: false,
+            told: kept.told.clone(),
+            covered: false,
+            games: Vec::new(),
+            list: None,
+            scroll: 0.0,
         };
         guard::give_back_what_was_left();
         // It ended without switching game mode off.
@@ -186,7 +208,7 @@ impl GamePanel {
     }
 
     fn keep(&self) {
-        let kept = Kept { before: self.before.map(power::text_of), mode: Some(self.wanted.title().into()) };
+        let kept = Kept { before: self.before.map(power::text_of), mode: Some(self.wanted.title().into()), told: self.told.clone() };
         if let Err(e) = kept::save(&file(), &kept) {
             log::debug(&format!("game.json: {e}"));
         }
@@ -210,9 +232,18 @@ impl GamePanel {
             return;
         }
         let next = wanted.cloned();
-        if let Some(v) = self.guard.take().and_then(Guard::finish) {
-            self.untold = v != Verdict::Quiet;
-            self.last = Some(v);
+        if let Some(g) = self.guard.take() {
+            let exe = g.game.exe.clone();
+            let (verdict, alone) = g.finish();
+            if let Some(v) = verdict {
+                self.untold = v != Verdict::Quiet;
+                self.last = Some(v);
+            }
+            if alone && !self.told.contains(&exe) {
+                self.told.push(exe);
+                self.covered = true;
+                self.keep();
+            }
         }
         self.guard = next.map(|g| Guard::start(g, self.calm, &self.leave));
     }
@@ -262,6 +293,18 @@ impl GamePanel {
         match crate::settings::edit::save_key("game", "auto", if on { "true" } else { "false" }) {
             Ok(_) => self.auto = on,
             Err(e) => self.trouble = Some(e.to_string()),
+        }
+    }
+
+    /// The user says which programs are games. Read again by itself (`ConfigChanged`).
+    fn name(&mut self, exes: &[String], add: bool) {
+        let games = exes.iter().filter(|e| !add || e.to_lowercase().ends_with(".exe")).fold(self.games.clone(), |g, e| list::changed(&g, e, add));
+        match crate::settings::edit::save_key("game", "games", &crate::settings::edit::toml_array(&games)) {
+            Ok(_) => self.games = games,
+            Err(e) => self.trouble = Some(e.to_string()),
+        }
+        if self.list.is_some() {
+            self.list = Some(list::look(&self.games));
         }
     }
 
@@ -634,11 +677,15 @@ impl Panel for GamePanel {
 
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.open = false;
+        self.list = None;
         self.trouble = None;
         self.measure();
     }
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
+        if let Some(all) = &self.list {
+            return list::draw(p, area, all, &mut self.scroll, hits);
+        }
         let theme = p.theme.clone();
         let (head, modes, [fps, cpu, gpu, total], below) = places(area);
         self.draw_head(p, head, hits);
@@ -651,6 +698,14 @@ impl Panel for GamePanel {
         self.draw_load(p, gpu, "GPU", r.gpu, r.gpu_temp, r.gpu_power, GPU_HOT, C_GPU);
         self.draw_total(p, total);
         let st = TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() };
+        let word = TextStyle { size: 11.0, weight: 600, color: theme.text, align: Align::Center, ..TextStyle::default() };
+        let w = p.text_width("Daftar game", &word).ceil() + 18.0;
+        let y = below.y - 3.0;
+        let chip = RectF { x: area.x + area.w - w, y, w, h: 20.0_f32.min(area.y + area.h - y) };
+        p.round_rect(chip, chip.h / 2.0, faint(theme.text, 0x26));
+        p.text("Daftar game", chip, &word);
+        hits.push(HitRegion { rect: chip, action: Action::Game(GameAction::List), drag: false });
+        let below = RectF { w: below.w - w - 6.0, ..below };
         if let Some(a) = &r.alarm {
             let (what, help) = heat::words(a, self.mode, &words_of(&COOL_KEY));
             return p.text(&format!("{what}. {help}"), below, &TextStyle { weight: 600, color: C_HOT, ..st });
@@ -677,6 +732,16 @@ impl Panel for GamePanel {
             GameAction::AllowFps => self.allow_fps(),
             GameAction::Auto => self.switch_auto(),
             GameAction::Started(g) => return self.started(g),
+            GameAction::List => {
+                self.scroll = 0.0;
+                self.list = if self.list.is_some() { None } else { Some(list::look(&self.games)) };
+            }
+            GameAction::Add(exe) => self.name(std::slice::from_ref(exe), true),
+            GameAction::Forget(exe) => self.name(std::slice::from_ref(exe), false),
+            GameAction::PickGame => {
+                let tx = self.tx.clone();
+                crate::tools::choose::any("Pilih program game (.exe)", move |files| tx.send(AppEvent::Game(News::Picked(files))));
+            }
         }
         true
     }
@@ -685,6 +750,7 @@ impl Panel for GamePanel {
         if matches!(e, AppEvent::ConfigChanged) {
             self.auto = ctx.cfg.game.auto;
             (self.calm, self.leave) = (ctx.cfg.game.calm, ctx.cfg.game.leave.clone());
+            self.games.clone_from(&ctx.cfg.game.games);
         }
         let AppEvent::Game(news) = e else { return false };
         match news {
@@ -704,6 +770,7 @@ impl Panel for GamePanel {
                 // Switched elsewhere, such as in Windows' own settings.
                 self.mode = r.mode;
             }
+            News::Picked(files) => self.name(files, true),
             News::Switched(Ok(())) => self.mode = power::active().and_then(Mode::of),
             News::Switched(Err(why)) => {
                 log::debug(&format!("power plan: {why}"));
@@ -732,7 +799,21 @@ impl Panel for GamePanel {
         }
         let told = self.last.as_ref().filter(|_| !self.on && std::mem::take(&mut self.untold));
         let note = told.map(|v| PopupKind::Note { glyph: GLYPH_GAME, title: "Yang ganggu pas main".into(), detail: v.words() });
-        self.trouble.take().map(PopupKind::Error).into_iter().chain(note).collect()
+        let covered = std::mem::take(&mut self.covered).then(|| PopupKind::Reminder { what: "Pil ketutup game tadi".into(), when: "Di game pilih Windowed Fullscreen".into() });
+        self.trouble.take().map(PopupKind::Error).into_iter().chain(note).chain(covered).collect()
+    }
+
+    fn smooth_wheel(&self) -> bool {
+        self.list.is_some()
+    }
+
+    fn set_scroll(&mut self, v: f32) {
+        self.scroll = v;
+    }
+
+    fn on_wheel(&mut self, delta: i32) -> bool {
+        self.scroll -= delta as f32 / 120.0 * list::ROW;
+        self.list.is_some()
     }
 
     fn game(&self) -> Option<Reading> {
@@ -776,7 +857,7 @@ mod tests {
 
     fn panel(on: bool, reading: Reading) -> GamePanel {
         let (tx, _) = EventSender::new(Default::default());
-        GamePanel { tx, on, open: true, before: None, view: if on { For::Games } else { For::Work }, wanted: Mode::Performance, mode: reading.mode, meter: None, reading, asking: false, trouble: None, auto: true, playing: None, heat: Watch::default(), guard: None, calm: false, leave: Vec::new(), last: None, untold: false }
+        GamePanel { tx, on, open: true, before: None, view: if on { For::Games } else { For::Work }, wanted: Mode::Performance, mode: reading.mode, meter: None, reading, asking: false, trouble: None, auto: true, playing: None, heat: Watch::default(), guard: None, calm: false, leave: Vec::new(), last: None, untold: false, told: Vec::new(), covered: false, games: Vec::new(), list: None, scroll: 0.0 }
     }
 
     fn said(time: &str, r: &Reading) -> String {
@@ -865,6 +946,14 @@ mod tests {
             for h in &hits {
                 assert!(h.rect.x >= area.x && h.rect.x + h.rect.w <= area.x + area.w + 0.1 && h.rect.y + h.rect.h <= area.y + area.h, "{h:?}");
             }
+            let mut listed = panel(false, playing());
+            listed.list = Some(list::tests::some());
+            let mut there = Vec::new();
+            shot::drawn(&dev, (w, h), 1.0, (0, 0), INK, |painter| listed.draw(painter, area, &mut there));
+            assert!(there.iter().all(|h| h.rect.x >= area.x && h.rect.x + h.rect.w <= area.x + area.w + 0.1 && h.rect.y + h.rect.h <= area.y + area.h + 0.1), "{there:?}");
+            for a in [GameAction::List, GameAction::PickGame, GameAction::Forget("racer.exe".into()), GameAction::Add("blender.exe".into())] {
+                assert!(there.iter().any(|h| h.action == Action::Game(a.clone())), "{w}x{h}: {a:?}");
+            }
             let has = |a: GameAction| hits.iter().any(|h| h.action == Action::Game(a.clone()));
             assert!(has(GameAction::Toggle) && has(GameAction::Auto) && has(GameAction::AllowFps) && MODES.iter().all(|m| has(GameAction::Mode(*m))));
             let (_, modes, tiles, below) = places(area);
@@ -880,6 +969,9 @@ mod tests {
         shot::tab(PanelId::Game, |p, area, hits| panel(true, playing()).draw(p, area, hits));
         let new = Reading { fps: None, cpu_temp: None, cpu_power: None, gpu_power: None, gpu_fan: None, access: Access::Ask, mode: Some(Mode::Balance), ..playing() };
         shot::tab_as("game-new", PanelId::Game, |p, area, hits| panel(false, new).draw(p, area, hits));
+        let mut listed = panel(false, playing());
+        listed.list = Some(list::tests::some());
+        shot::tab_as("game-list", PanelId::Game, |p, area, hits| listed.draw(p, area, hits));
         let signin = Reading { access: Access::SignIn, fps: None, ..playing() };
         shot::tab_as("game-signin", PanelId::Game, |p, area, hits| panel(true, signin).draw(p, area, hits));
         *COOL_KEY.lock().unwrap() = "Ctrl+Alt+L".into();

@@ -105,6 +105,9 @@ struct Tally {
     played_s: f32,
     /// By program: seconds above `NOISY`, and percent times seconds.
     loud: HashMap<String, (f32, f32)>,
+    /// Seconds in which the game had the screen for itself, and nothing could
+    /// be shown over it.
+    alone_s: f32,
 }
 
 impl Tally {
@@ -115,6 +118,11 @@ impl Tally {
             l.0 += dt;
             l.1 += dt * cpu;
         }
+    }
+
+    /// For most of the time.
+    fn alone(&self) -> bool {
+        self.played_s >= 30.0 && self.alone_s * 2.0 > self.played_s
     }
 
     /// The loudest one: program, percent on average, seconds.
@@ -267,14 +275,16 @@ impl Guard {
         Guard { game, state }
     }
 
-    /// It is over: everything goes back, and who disturbed. None after a short one.
-    pub fn finish(self) -> Option<Verdict> {
+    /// It is over: everything goes back, and who disturbed (None after a short
+    /// one), and whether the game kept the screen for itself.
+    pub fn finish(self) -> (Option<Verdict>, bool) {
         let tally = locked(&self.state).tally.clone();
         drop(self);
-        (tally.played_s >= PLAYED_S).then(|| match tally.worst() {
+        let verdict = (tally.played_s >= PLAYED_S).then(|| match tally.worst() {
             None => Verdict::Quiet,
             Some((file, cpu, s)) => Verdict::Disturbed(name_of(file), cpu, s),
-        })
+        });
+        (verdict, tally.alone())
     }
 }
 
@@ -341,6 +351,7 @@ fn run(state: &Mutex<State>, game: &Game, calms: bool, rules: &Rules) {
                 Vec::new()
             };
             looks += 1;
+            let alone = crate::monitors::game_holds_screen();
             let mut s = locked(state);
             if s.off {
                 return;
@@ -348,6 +359,7 @@ fn run(state: &Mutex<State>, game: &Game, calms: bool, rules: &Rules) {
             // A longer gap was sleep.
             if let Some((dt, busy)) = took.filter(|(dt, _)| *dt < 10.0) {
                 s.tally.add(dt, &busy);
+                s.tally.alone_s += if alone { dt } else { 0.0 };
             }
             s.calm(next);
         } else {
@@ -394,6 +406,12 @@ mod tests {
         assert_eq!(t.played_s, 135.0);
         assert_eq!(Verdict::Disturbed("Browser".into(), 18.4, 130.0).words(), "Browser makan 18% CPU selama 2 menit");
         assert_eq!(Verdict::Disturbed("Browser".into(), 9.0, 40.0).words(), "Browser makan 9% CPU selama 40 detik");
+    }
+
+    #[test]
+    fn a_game_that_keeps_the_screen_is_noticed_but_not_a_moment_of_it() {
+        let t = |played_s, alone_s| Tally { played_s, alone_s, ..Tally::default() }.alone();
+        assert!(t(300.0, 290.0) && !t(300.0, 60.0) && !t(9.0, 9.0) && !t(0.0, 0.0));
     }
 
     #[test]

@@ -83,6 +83,16 @@ into the folder's `.claude/settings.local.json`. The modes are Claude Code's own
 `acceptEdits` by itself runs `rm` in the folder without asking, so `DELETES`
 makes it ask. `agy` can't ask at all. `live_questions` tries the answers,
 `live_question_on_the_closed_island` the card.
+`history.rs` lists every conversation Claude Code keeps on this PC
+(`~\.claude\projects`, only read, and only the two ends of a file: one may be 100 MB),
+from VS Code, the terminal, Claude's app and here (`panel/talks_page.rs`, the clock in the
+tab). A click shows its last turns and goes on with `--resume`. One that another program
+has open (`~\.claude\sessions`, a note per process; the `.key` files beside them are
+secrets and are never read) goes on as a copy, `--fork-session`, asked again right
+before each run (`is_open`). A member's run is not kept (`--no-session-persistence`), and
+`NOT_OURS` in `run.rs` takes away what Claude Code tells its children, for when it
+started us. Antigravity's conversations are in SQLite and are not listed. `live_talks`
+reads the real ones and prints only numbers.
 With "Orchestrator" picked, Claude leads a team: the lead gets one more tool from
 the desk, `kerjakan`.
 Each task is a run of its own (`run::work`), the tasks of one call at the same
@@ -141,6 +151,9 @@ told after the game if it was 20 seconds or more, and in the tab), and with `[ga
 apps get Windows' "below normal" priority, never the game's own folder, Windows, what can
 be heard, `LEAVE` or `[game] leave`. What a slowed app starts is as slow as itself, so
 that is given back too (`give_back`); the list is in `data\calmed.json` first.
+`list.rs` is the page with the known games ("Daftar game"), where the user adds what runs, or a
+file, to `[game] games`. A game in exclusive fullscreen covers the island; that is said once
+for each game after it (`alone_s`), as nothing can be drawn over it without going into it.
 Programs run as administrator can't be reached. `live_guard` tries it with two
 stand-ins, `look_who_would_step_back` only lists.
 `live_a_game_starts` tries the automatic part with a
@@ -161,7 +174,10 @@ time without watts taken as average). `data\laporan\<date>.txt` tells the day, w
 what a week, a month and a year come to (`usual`: whole days before, days off too).
 It is written every 10 minutes, past midnight, and when Windows shuts down
 (`WM_ENDSESSION`, `Panel::on_shutdown`: no `Drop` runs then). The page icon in the
-tab opens it, the bin deletes the files too. `[screentime] report` and `price`
+tab opens it, the bin deletes the files too. `recap.rs` and `recap_view.rs` do the same for a
+week ("Rekap"): the best hours, the apps that took most, and what changed since the week
+before, with each app as Kerja, Hiburan or Lainnya (guessed, a click changes it). So 21 days
+are kept (`KEPT`); on Monday a popup tells of last week once, and `minggu-<date>.txt` is written. `[screentime] report` and `price`
 (rupiah a kWh; a number that ages: PLN may change it every quarter).
 
 **The Phone tab** (`src/send/`, `PanelId::Send`, this fork's own, Indonesian only).
@@ -179,6 +195,19 @@ the tab without a phone, 5 after one was last heard (`quiet`). With `[send] reme
 it stays open, with the token and phones sealed in `data\hp.dat`. In tests it is on
 127.0.0.1, where the firewall asks nobody. `live_phone` shows the whole way on the
 island, `live_door` waits for a real browser.
+
+**Turning the PC off** (`src/off/`, this fork's own, Indonesian only): the page "Jadwal
+mati" in Quick Controls, after a while, at a time (also every day), or once Claude is done.
+`plan.rs` decides and is tested to the last second without Windows; `watch.rs` is a thread that
+is there only with a plan (a look every 20 s, every second in the last minute); `act.rs`
+does it, **never by force** (no `EWX_FORCE`: an app with something unsaved can hold it
+up, the owner wants that) and **never in a test** (`cfg!(test)`). The plan is taken out of
+`data\jadwal.json` before it is done, so it can't happen again at the next start; one for once
+ends with the PC's next start, and one that was slept through is not made up for. There is
+always a whole last minute on the screen: `sync_off` in `app.rs` shows it over a fullscreen
+film, a paused notch and an open tab. It waits (`Held`) while Claude is at work, here
+(`run::working`) or anywhere on the PC (`history::at_work`: any state but "idle"), and while a
+game is in front. `live_last_minute` shows it all on the screen.
 
 To add a tab: a variant in `PanelId` (names, title, glyph), a line in
 `make_panel` (`app.rs`), its `Action` variant (`ui/hit.rs`), its place in
@@ -233,6 +262,7 @@ comments and order stay.
 | `app.rs`, `layout.rs`, `presence.rs`, `monitors.rs` | the island: sizes, when it hides, goes slim or opens, which screen |
 | `window/` | the overlay window, tray icon, hotkeys, keyboard hooks, watching other windows |
 | `render/`, `ui/` | compositor visuals, devices, pictures; painter, tabs, text field, logos |
+| `off/` | turning the PC off at a time |
 | `music/`, `search/`, `ai/`, `calendar/` (with reminders), `todo/`, `notes/`, `widgets/`, `wallpaper/`, `tools/`, `shelf/`, `send/`, `taskmgr/`, `screentime/`, `clipboard/`, `notifications/`, `controls/` | one per tab |
 | `popups/` | volume, brightness, Caps Lock and so on, and keeping Windows' own popups away |
 | `preview/` | Space on a file in Explorer |
@@ -788,6 +818,10 @@ The wiki is a git repository of its own (`PixelPerch.wiki.git`, branch
 
 - The dock's own look at the top, left and right was only seen not to crash, and
   never with two screens or at another scale than 100%.
+- A conversation of VS Code's was gone on with only by a stand-in that holds one open as VS Code
+  does, not by VS Code itself.
+- The PC was never really turned off, put to sleep or hibernated by a plan of ours: only up to
+  that call, and that the right to do it is given.
 - The Phone tab was tried with Chrome at a phone's size and with our own tests, never
   with a real phone, nor through Windows' firewall.
 - The genie was tried with one window of a test program, on one screen at 100%, with the

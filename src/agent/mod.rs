@@ -5,6 +5,7 @@
 pub mod agy;
 pub mod ask;
 pub mod files;
+pub mod history;
 pub mod markdown;
 pub mod models;
 pub mod parts;

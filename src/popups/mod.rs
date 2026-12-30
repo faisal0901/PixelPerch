@@ -40,6 +40,8 @@ pub enum PopupKind {
     Ask(Box<crate::agent::ask::Question>),
     /// A phone asks whether it may send something, with two buttons.
     Phone(crate::send::panel::Ask),
+    /// The PC goes off in a minute, with two buttons.
+    Off(crate::off::page::Warning),
 }
 
 const ERROR_MS: u64 = 5000;
@@ -51,6 +53,8 @@ const AGENT_MS: u64 = 5000;
 const ASK_MS: u64 = 15_000;
 /// After that the question is still in its tab.
 const PHONE_MS: u64 = 30_000;
+/// Taken away once the minute is over, or it was answered.
+const OFF_MS: u64 = 90_000;
 /// One that something else came before has at least this much left.
 const ASK_LEAST_MS: u64 = 5000;
 
@@ -65,6 +69,7 @@ impl PopupKind {
             PopupKind::Agent { .. } => AGENT_MS,
             PopupKind::Ask(_) => ASK_MS,
             PopupKind::Phone(_) => PHONE_MS,
+            PopupKind::Off(_) => OFF_MS,
             _ => configured,
         }
     }
@@ -76,7 +81,7 @@ impl PopupKind {
             PopupKind::Bluetooth { .. } | PopupKind::BluetoothGone { .. } | PopupKind::Wifi { .. } | PopupKind::Error(_) | PopupKind::Timer { .. } | PopupKind::Reminder { .. } | PopupKind::Notification { .. } | PopupKind::Note { .. } | PopupKind::Agent { .. } => {
                 SizeClass::Popup
             },
-            PopupKind::Ask(_) | PopupKind::Phone(_) => SizeClass::Ask,
+            PopupKind::Ask(_) | PopupKind::Phone(_) | PopupKind::Off(_) => SizeClass::Ask,
         }
     }
 
@@ -92,7 +97,7 @@ impl PopupKind {
 
     /// It has buttons, and waits for an answer.
     pub fn asks(&self) -> bool {
-        matches!(self, PopupKind::Ask(_) | PopupKind::Phone(_))
+        matches!(self, PopupKind::Ask(_) | PopupKind::Phone(_) | PopupKind::Off(_))
     }
 
     /// `other` takes its place; two reminders both show.
@@ -178,6 +183,12 @@ impl PopupQueue {
         self.showing.take_if(|(k, _)| matches!(k, PopupKind::Phone(_))).is_some()
     }
 
+    /// Takes away the warning that the PC goes off; whether it was showing.
+    pub fn drop_off(&mut self) -> bool {
+        self.waiting.retain(|(k, _)| !matches!(k, PopupKind::Off(_)));
+        self.showing.take_if(|(k, _)| matches!(k, PopupKind::Off(_))).is_some()
+    }
+
     /// The pointer is on it: it stays until `until` at least.
     pub fn hold(&mut self, until: u64) {
         if let Some((_, deadline)) = &mut self.showing {
@@ -261,6 +272,7 @@ pub fn popup_content(k: &PopupKind) -> PopupContent {
         PopupKind::Agent { ok: false, detail } => ('\u{E7BA}', "Berhenti".into(), detail.clone(), None),
         PopupKind::Ask(q) => (crate::agent::ask::GLYPH_COMMAND, q.title(), q.short(), None),
         PopupKind::Phone(a) => ('\u{E8EA}', a.title(), a.detail(), None),
+        PopupKind::Off(w) => (crate::off::page::GLYPH_POWER, w.title(), w.detail(), None),
     };
     let muted = matches!(k, PopupKind::Volume { muted: true, .. });
     PopupContent { glyph, title, detail, level, muted }

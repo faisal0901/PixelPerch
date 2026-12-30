@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
@@ -17,6 +18,7 @@ use windows::core::w;
 use super::agy;
 use super::ask::Asked;
 use super::files::Attached;
+use super::history::{self, Opened, Talk};
 use super::models::Engine;
 use super::stream::{self, Update};
 use super::team::{self, Crew};
@@ -33,6 +35,23 @@ const HELPERS: &str = "Agent,Task,Workflow,ScheduleWakeup";
 /// Not for anybody: questions with answers to pick from, and going into a plan
 /// and out of it. It asks in its answer, and the plan is the answer.
 const DIALOGS: &str = "AskUserQuestion,EnterPlanMode,ExitPlanMode";
+/// What Claude Code tells the programs it starts about itself. When it started
+/// us (from its terminal), a run of ours is none of its helpers, and its
+/// conversation isn't VS Code's.
+const NOT_OURS: [&str; 12] = [
+    "CLAUDECODE",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+];
 /// Of what it complains about, this much is kept.
 const MOST_ERRORS: u64 = 4000;
 
@@ -54,6 +73,10 @@ pub enum News {
     File(Attached),
     /// What Antigravity offers, or why that is not known, and how much is left.
     Models { models: Result<Vec<agy::Model>, String>, left: Option<String> },
+    /// The conversations there are on this PC.
+    Talks(Vec<Talk>),
+    /// One of them was read, to go on with.
+    Talk(Opened),
 }
 
 /// What it may do with the files of the folder.
@@ -159,7 +182,8 @@ fn arguments(t: &Task) -> Vec<&str> {
             }
             a.extend(["--disallowedTools", DIALOGS]);
             if t.member {
-                a.extend(["--strict-mcp-config", "--disallowedTools", HELPERS]);
+                // Nobody goes on with its conversation: it would only fill the list.
+                a.extend(["--no-session-persistence", "--strict-mcp-config", "--disallowedTools", HELPERS]);
             }
             if t.leave == Leave::Read {
                 a.extend(["--disallowedTools", CHANGES]);
@@ -200,8 +224,26 @@ pub fn start(id: u64, task: Task, tx: EventSender) -> Run {
     Run { id, hold }
 }
 
+/// How many runs are under way.
+static UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an agent of this app is at work, or one of its team.
+pub fn working() -> bool {
+    UNDER_WAY.load(Ordering::Relaxed) > 0
+}
+
+struct Counted;
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        UNDER_WAY.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Runs it to its end; what it says goes to `say`.
 pub(super) fn work(task: Task, hold: &Mutex<Hold>, say: &mut dyn FnMut(Update)) -> Result<(), String> {
+    UNDER_WAY.fetch_add(1, Ordering::Relaxed);
+    let _counted = Counted;
     let engine = task.engine;
     let name = engine.program();
     let program = program(engine).ok_or_else(|| {
@@ -213,8 +255,17 @@ pub(super) fn work(task: Task, hold: &Mutex<Hold>, say: &mut dyn FnMut(Update)) 
     }
     let says = |e: &dyn std::fmt::Display| format!("{name} tidak bisa dijalankan: {e}");
     let job = Job::new().map_err(|e| says(&e))?;
-    let mut child = Command::new(program)
-        .args(arguments(&task))
+    let mut args = arguments(&task);
+    // Two programs in one conversation would write over each other.
+    if engine == Engine::Claude && args.contains(&"--resume") && task.resume.as_deref().is_some_and(history::is_open) {
+        args.push("--fork-session");
+    }
+    let mut command = Command::new(program);
+    for name in NOT_OURS {
+        command.env_remove(name);
+    }
+    let mut child = command
+        .args(args)
         .current_dir(&task.folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -353,7 +404,7 @@ mod tests {
     #[test]
     fn a_member_that_only_reads_can_not_change_anything() {
         let t = Task { leave: Leave::Read, member: true, ..task("haiku", None) };
-        assert!(arguments(&t).join("|").contains("--strict-mcp-config|--disallowedTools|Agent,Task,Workflow,ScheduleWakeup|--disallowedTools|Edit,Write,NotebookEdit,Bash,PowerShell|--permission-mode|default"));
+        assert!(arguments(&t).join("|").contains("--no-session-persistence|--strict-mcp-config|--disallowedTools|Agent,Task,Workflow,ScheduleWakeup|--disallowedTools|Edit,Write,NotebookEdit,Bash,PowerShell|--permission-mode|default"));
         // The lead knows the way to its team, and the token is not on the command line.
         let t = Task { desk: Some(r"C:\d\tim.json".into()), leads: true, leave: Leave::Edit, ..task("opus", None) };
         assert!(arguments(&t).join("|").contains(r"--mcp-config|C:\d\tim.json|--permission-prompt-tool|mcp__tim__izin|--allowedTools|mcp__tim__kerjakan|"));

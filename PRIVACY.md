@@ -13,9 +13,11 @@ PC.
 |---|---|---|
 | What you copy | the clipboard history | at most 200 items unless you choose another number, until you delete them |
 | Your notifications, if Windows gives it access | to show them in the island | not saved |
-| Which app is in front and which run behind it | screen time: names of apps and minutes | at most 14 days; in the days' reports (`laporan`, ordinary text files) a year, or until you delete them with the bin in the tab |
+| Which app is in front and which run behind it | screen time: names of apps and minutes, also by the hour, and whether an app is work or fun | at most 21 days; in the days' and weeks' reports (`laporan`, ordinary text files) a year, or until you delete them with the bin in the tab |
 | Which programs use much of the processor while you play | to tell you after the game | only in memory; the list of apps slowed meanwhile until the game is over |
 | How long the PC is on and the watts it takes | the electricity in the day's report | the same |
+| Your conversations with Claude Code, when you open the list in the Agent tab (this fork only) | to show them and go on with one. What you write there goes to Anthropic through Claude Code, as always | only read, and nothing of them is saved by this app |
+| Whether Claude Code is at work, and whether a game is in front, only near the time you chose for turning the PC off (this fork only) | to wait until they are done | only in memory |
 | Wi-Fi networks nearby, when you open their list | to show and join them. Windows counts this as your location and asks you first | not saved |
 | What plays on your PC | the music tab | not saved |
 | The sound going to your speakers, while the closed island shows a song's bars | so the bars move with the music | only looked at in memory, never saved |
